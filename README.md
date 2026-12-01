@@ -62,6 +62,9 @@ cachekit-ts/
 
 ## Documentation
 
+> [!NOTE]
+> docs.cachekit.io is not live yet, so the site links below do not resolve. Until it is, the [package README](packages/cachekit/README.md) is the reference.
+
 - [Quickstart](https://docs.cachekit.io/typescript/quickstart/)
 - [Cloudflare Workers quickstart](https://docs.cachekit.io/typescript/workers-quickstart/)
 - [Backends reference](https://docs.cachekit.io/typescript/reference/backends/)
