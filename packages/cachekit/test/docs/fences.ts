@@ -46,7 +46,7 @@ export function extractFences(file: string, text: string): Fence[] {
     const start = i;
     const body: string[] = [];
     for (i++; i < lines.length; i++) {
-      // A closer is indented at most 3 spaces past its opener (CommonMark),
+      // A closer is indented at most 3 spaces past its opener,
       // so a deeper ``` inside the code, such as in a comment, does not close it.
       const close = lines[i].trim();
       const closeIndent = lines[i].length - lines[i].trimStart().length;
@@ -96,37 +96,6 @@ export interface CheckOptions {
   ambient: string;
 }
 
-/**
- * Rewrites each method signature as a function-typed property, keeping every
- * line where it was: `get<T>(key: string): R` becomes `get: <T>(key: string) => R`.
- * TypeScript compares method parameters bivariantly, so a documented
- * parameter type wider than the real one would pass; a property's function
- * type is compared strictly.
- */
-function strictMembers(code: string): string {
-  const prefix = 'type __T = {\n';
-  const text = `${prefix}${code}\n};`;
-  const source = ts.createSourceFile('members.ts', text, ts.ScriptTarget.Latest, true);
-  const edits: { start: number; end: number; text: string }[] = [];
-  const visit = (node: ts.Node): void => {
-    if (ts.isMethodSignature(node) && node.type) {
-      const nameEnd = (node.questionToken ?? node.name).end;
-      edits.push({ start: nameEnd, end: nameEnd, text: ': ' });
-      const colon = node
-        .getChildren(source)
-        .find((child) => child.kind === ts.SyntaxKind.ColonToken);
-      if (colon) edits.push({ start: colon.getStart(source), end: colon.end, text: ' =>' });
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  let out = text;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
-  }
-  return out.slice(prefix.length, out.length - '\n};'.length);
-}
-
 // Lines fenceSource puts above a `member-of` fence's code.
 const MEMBER_PREFIX_LINES = 2;
 
@@ -135,18 +104,21 @@ function fenceSource(fence: Fence): string {
   // `export {}` makes each fence a module, so a fence's own `const cache`
   // shadows the ambient one instead of clashing with it.
   if (!fence.memberOf) return `${fence.code}\nexport {};\n`;
-  // The documented members form a type the real one must be assignable to: a
-  // renamed or missing member, a different return type, or a parameter type
-  // the real member does not accept fails. A documented parameter the real
-  // member lacks does not, because a function with fewer parameters is
-  // assignable to one with more.
+  // Each documented member must match the real one exactly: a missing or
+  // renamed member, a different parameter, option or return type, or a
+  // parameter the real member lacks all fail. `__check` reports most of these
+  // by member; `__exact` names a member that is assignable but not identical
+  // (a documented type wider or narrower than the real one).
   return [
     `import type { ${fence.memberOf} as __Actual } from '@cachekit-io/cachekit';`,
     'type __Documented = {',
-    strictMembers(fence.code),
+    fence.code,
     '};',
     'declare const __actual: __Actual;',
     'export const __check: __Documented = __actual;',
+    'type __Eq<A, B> = (<G>() => G extends A ? 1 : 2) extends (<G>() => G extends B ? 1 : 2) ? true : false;',
+    'type __Off = { [K in keyof __Documented]: __Eq<__Documented[K], __Actual[K & keyof __Actual]> extends true ? never : K }[keyof __Documented];',
+    'export const __exact: [__Off] extends [never] ? true : __Off = true;',
     '',
   ].join('\n');
 }

@@ -59,8 +59,8 @@ pull request there too.
   values. Every assumed name a `run` fence uses needs a runtime value in the test's `inScope`.
 - **Signatures.** A fence that lists members of a type rather than statements, such as
   `get<T>(key: string): Promise<T | null>`, is tagged `member-of="Cache"` (or the type it
-  documents). A missing member, a different return type or a parameter type the real member does
-  not accept fails; an extra documented parameter does not.
+  documents). Each documented member must match the real one exactly: a missing or renamed member,
+  a parameter, option or return type that differs, or a parameter the real member lacks fails.
 - **Opting out.** Tag the fence `skip="<one-line reason>"`. Use it only for an example that cannot
   compile, such as a deliberately wrong snippet, and never to get a stale example past the check.
 
