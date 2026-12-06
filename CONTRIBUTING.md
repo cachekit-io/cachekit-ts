@@ -46,7 +46,9 @@ or without the hyphen, in every tracked text file except the packages' `CHANGELO
 `pnpm test` type-checks every `ts` or `typescript` code fence in `packages/cachekit/README.md`
 against the package source at that commit (`packages/cachekit/test/docs/readme-examples.test.ts`).
 An example that no longer compiles fails the run with the README line of the error, so a change to
-the API updates its examples in the same pull request.
+the API updates its examples in the same pull request. docs.cachekit.io checks its own TypeScript
+examples against this repository's `main` the same way, so a change that breaks one of them needs a
+pull request there too.
 
 - **Assumed names.** A fence may use a name an earlier example or the reader's app sets up (`cache`,
   `createCache`, `db`, `env`, …) only if `packages/cachekit/test/docs/ambient.ts` declares it.
@@ -57,7 +59,8 @@ the API updates its examples in the same pull request.
   values. Every assumed name a `run` fence uses needs a runtime value in the test's `inScope`.
 - **Signatures.** A fence that lists members of a type rather than statements, such as
   `get<T>(key: string): Promise<T | null>`, is tagged `member-of="Cache"` (or the type it
-  documents): the real type must satisfy every documented member.
+  documents). A missing member, a different return type or a parameter type the real member does
+  not accept fails; an extra documented parameter does not.
 - **Opting out.** Tag the fence `skip="<one-line reason>"`. Use it only for an example that cannot
   compile, such as a deliberately wrong snippet, and never to get a stale example past the check.
 

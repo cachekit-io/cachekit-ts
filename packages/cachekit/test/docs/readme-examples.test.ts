@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createCache } from '../../src/index.js';
 import { file } from '../../src/backends/file.js';
 import { checkFences, extractFences } from './fences.js';
@@ -33,7 +33,6 @@ const fences = DOCS.flatMap((doc) => extractFences(doc, readFileSync(resolve(pkg
 const diagnostics = checkFences(fences, {
   dir: here,
   ambient: resolve(here, 'ambient.ts'),
-  typesFrom: '@cachekit-io/cachekit',
   compilerOptions: {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -63,23 +62,22 @@ function localise(code: string): string {
 const scratch = mkdtempSync(join(tmpdir(), 'cachekit-docs-'));
 
 // Runtime values for the ambient.ts names a `run` fence uses. The cache is
-// file-backed, so the examples run without Redis or the network.
+// file-backed, so the examples run without Redis or the network, and has no
+// L1: an unencrypted L1 hit returns the object the caller stored, so with L1
+// on, a round trip would pass even if the backend stored nothing.
 const inScope = {
-  cache: createCache({ backend: file({ cacheDir: join(scratch, 'cache') }) }),
-  value: { id: 1, name: 'Alice' },
+  cache: createCache({
+    backend: file({ cacheDir: join(scratch, 'cache') }),
+    l1: { enabled: false },
+  }),
   vec: new Float32Array([0.25, -1.5, 3]),
-  fetchData: async (id: number) => ({ id }),
-  myLogger: { warn: () => {} },
 };
 
 beforeAll(() => {
   Object.assign(globalThis, inScope);
-  // A fixed test key (hex, 32 bytes) for the encryption examples.
-  vi.stubEnv('CACHEKIT_MASTER_KEY', '00'.repeat(32));
 });
 
 afterAll(async () => {
-  vi.unstubAllEnvs();
   await inScope.cache.close();
   for (const name of Object.keys(inScope)) Reflect.deleteProperty(globalThis, name);
   rmSync(scratch, { recursive: true, force: true });

@@ -31,8 +31,9 @@ export interface Fence {
 }
 
 const LANGS = new Set(['ts', 'typescript']);
-// CommonMark: up to 3 spaces of indent, then 3+ backticks or tildes.
-const OPEN = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)(.*)$/;
+// Any indent, not CommonMark's 0-3 spaces: in MDX a fence inside a component
+// or a list item is indented, and must not be skipped.
+const OPEN = /^([ \t]*)(`{3,}|~{3,})\s*([^\s`]*)(.*)$/;
 
 /** Reads every `ts`/`typescript` fence in a Markdown or MDX document. */
 export function extractFences(file: string, text: string): Fence[] {
@@ -41,13 +42,14 @@ export function extractFences(file: string, text: string): Fence[] {
   for (let i = 0; i < lines.length; i++) {
     const open = OPEN.exec(lines[i]);
     if (!open) continue;
-    const [, marker, lang, meta] = open;
+    const [, indent, marker, lang, meta] = open;
     const start = i;
     const body: string[] = [];
     for (i++; i < lines.length; i++) {
       const close = lines[i].trim();
       if (close.startsWith(marker) && /^(`+|~+)$/.test(close) && close[0] === marker[0]) break;
-      body.push(lines[i]);
+      // Strip the fence's own indent, as Markdown does.
+      body.push(lines[i].replace(new RegExp(`^[ \\t]{0,${indent.length}}`), ''));
     }
     if (i === lines.length) throw new Error(`${file}:${start + 1}: unclosed code fence`);
     if (!LANGS.has(lang.toLowerCase())) continue;
@@ -55,26 +57,20 @@ export function extractFences(file: string, text: string): Fence[] {
     if (/\bskip\b/.test(meta) && !skip) {
       throw new Error(`${file}:${start + 1}: skip needs a reason, as skip="…"`);
     }
-    const memberOf = /\bmember-of="([^"]+)"/.exec(meta)?.[1];
-    if (/\bmember-of\b/.test(meta) && !/^[A-Za-z_$][\w$]*$/.test(memberOf ?? '')) {
-      throw new Error(`${file}:${start + 1}: member-of needs a type name, as member-of="Cache"`);
-    }
-    const run = /\brun\b/.test(meta);
-    if (run && memberOf) throw new Error(`${file}:${start + 1}: a member-of fence cannot run`);
     fences.push({
       file,
       line: start + 1,
       code: body.join('\n'),
-      run,
+      run: /\brun\b/.test(meta),
       skip,
-      memberOf,
+      memberOf: /\bmember-of="([^"]+)"/.exec(meta)?.[1],
     });
   }
   return fences;
 }
 
 /** The virtual file name a fence is compiled under, unique per fence. */
-export function fenceFileName(dir: string, fence: Fence, index: number): string {
+function fenceFileName(dir: string, fence: Fence, index: number): string {
   const base = fence.file.replace(/[^A-Za-z0-9]+/g, '_');
   return ts.sys.resolvePath(`${dir}/__fence_${base}_L${fence.line}_${index}.ts`);
 }
@@ -88,24 +84,56 @@ export interface CheckOptions {
    * `.d.ts`: with skipLibCheck on, an error in a `.d.ts` is never reported.
    */
   ambient: string;
-  /** The module a `member-of` type is imported from. */
-  typesFrom: string;
 }
 
-// Lines checkFences puts above a `member-of` fence's code.
+/**
+ * Rewrites each method signature as a function-typed property, keeping every
+ * line where it was: `get<T>(key: string): R` becomes `get: <T>(key: string) => R`.
+ * TypeScript compares method parameters bivariantly, so a documented
+ * parameter type wider than the real one would pass; a property's function
+ * type is compared strictly.
+ */
+function strictMembers(code: string): string {
+  const prefix = 'type __T = {\n';
+  const text = `${prefix}${code}\n};`;
+  const source = ts.createSourceFile('members.ts', text, ts.ScriptTarget.Latest, true);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isMethodSignature(node) && node.type) {
+      const nameEnd = (node.questionToken ?? node.name).end;
+      edits.push({ start: nameEnd, end: nameEnd, text: ': ' });
+      const colon = node
+        .getChildren(source)
+        .find((child) => child.kind === ts.SyntaxKind.ColonToken);
+      if (colon) edits.push({ start: colon.getStart(source), end: colon.end, text: ' =>' });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  }
+  return out.slice(prefix.length, out.length - '\n};'.length);
+}
+
+// Lines fenceSource puts above a `member-of` fence's code.
 const MEMBER_PREFIX_LINES = 2;
 
 /** The module source a fence is compiled as. */
-function fenceSource(fence: Fence, typesFrom: string): string {
+function fenceSource(fence: Fence): string {
   // `export {}` makes each fence a module, so a fence's own `const cache`
   // shadows the ambient one instead of clashing with it.
   if (!fence.memberOf) return `${fence.code}\nexport {};\n`;
-  // The documented members form a type the real one must be assignable to:
-  // a renamed method, a dropped one or a changed parameter type fails.
+  // The documented members form a type the real one must be assignable to: a
+  // renamed or missing member, a different return type, or a parameter type
+  // the real member does not accept fails. A documented parameter the real
+  // member lacks does not, because a function with fewer parameters is
+  // assignable to one with more.
   return [
-    `import type { ${fence.memberOf} as __Actual } from '${typesFrom}';`,
+    `import type { ${fence.memberOf} as __Actual } from '@cachekit-io/cachekit';`,
     'type __Documented = {',
-    fence.code,
+    strictMembers(fence.code),
     '};',
     'declare const __actual: __Actual;',
     'export const __check: __Documented = __actual;',
@@ -115,7 +143,8 @@ function fenceSource(fence: Fence, typesFrom: string): string {
 
 /**
  * Type-checks every fence in one program. Returns each fence's diagnostics as
- * `file:line: message` strings, keyed by the fence's index in `fences`.
+ * `file:line: message` strings, keyed by the fence's index in `fences`. A
+ * skipped fence is left out of the program, so it cannot affect the others.
  */
 export function checkFences(
   fences: readonly Fence[],
@@ -124,9 +153,10 @@ export function checkFences(
   const files = new Map<string, number>();
   const sources = new Map<string, string>();
   fences.forEach((fence, index) => {
+    if (fence.skip) return;
     const name = fenceFileName(options.dir, fence, index);
     files.set(name, index);
-    sources.set(name, fenceSource(fence, options.typesFrom));
+    sources.set(name, fenceSource(fence));
   });
 
   const host = ts.createCompilerHost(options.compilerOptions, true);

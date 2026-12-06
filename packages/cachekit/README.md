@@ -703,7 +703,7 @@ Get a value by key. Returns `null` if not found.
 
 Set a value with optional TTL override.
 
-```typescript run
+```typescript
 await cache.set('key', value, { ttl: 60, namespace: 'custom' });
 ```
 
@@ -715,7 +715,7 @@ Delete a key. Returns `true` if the key existed and was deleted. CacheKit Cloud 
 
 Wrap an async function with caching.
 
-```typescript run
+```typescript
 const cachedFn = cache.wrap(async (id: number) => fetchData(id), {
   namespace: 'api:getData',
   ttl: 300,
@@ -739,7 +739,7 @@ skips only the first L1 lookup, and on a miss still reads and fills L1.
 
 Invalidate cache entries.
 
-```typescript run
+```typescript
 // Invalidate everything
 await cache.invalidate('global');
 
@@ -758,7 +758,7 @@ expires.
 Clearing one key fleet-wide therefore takes both calls, `'params'` first so
 that no peer can backfill from L2 in between:
 
-```typescript run
+```typescript
 // L2 + this instance's L1
 await cache.invalidate('params', { key: 'users:getUser:abc123...' });
 // peers drop their L1 copies
@@ -775,7 +775,7 @@ L2 write (write-behind, and on Node stale-grace revalidation).
 
 ## Error handling
 
-```typescript run
+```typescript
 import {
   CachekitError,
   BackendError,
@@ -928,7 +928,7 @@ connection events, and read anomalies such as an envelope-shaped value that
 fails its integrity check on an unencrypted compression-off cache) defaults to
 `console.error`; route it into your own logging pipeline with `setLogger`:
 
-```typescript run
+```typescript
 import { setLogger } from '@cachekit-io/cachekit';
 
 setLogger((message, error) => myLogger.warn({ error }, message));
@@ -1042,7 +1042,7 @@ runtime AES-NI probe on x86/x86_64, and a runtime probe
 for the Armv8 Crypto Extension's AES instructions on aarch64 (a Raspberry Pi 4,
 a Cortex-A72 without the Crypto Extension, reports `false`).
 
-```typescript run
+```typescript
 import { EncryptionManager } from '@cachekit-io/cachekit';
 
 const manager = new EncryptionManager(process.env.CACHEKIT_MASTER_KEY!, 'tenant-123');
