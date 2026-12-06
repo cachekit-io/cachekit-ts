@@ -46,8 +46,18 @@ export function extractFences(file: string, text: string): Fence[] {
     const start = i;
     const body: string[] = [];
     for (i++; i < lines.length; i++) {
+      // A closer is indented at most 3 spaces past its opener (CommonMark),
+      // so a deeper ``` inside the code, such as in a comment, does not close it.
       const close = lines[i].trim();
-      if (close.startsWith(marker) && /^(`+|~+)$/.test(close) && close[0] === marker[0]) break;
+      const closeIndent = lines[i].length - lines[i].trimStart().length;
+      if (
+        closeIndent <= indent.length + 3 &&
+        close.startsWith(marker) &&
+        /^(`+|~+)$/.test(close) &&
+        close[0] === marker[0]
+      ) {
+        break;
+      }
       // Strip the fence's own indent, as Markdown does.
       body.push(lines[i].replace(new RegExp(`^[ \\t]{0,${indent.length}}`), ''));
     }
