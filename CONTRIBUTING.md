@@ -55,6 +55,9 @@ the API updates its examples in the same pull request.
   against a file-backed `cache`, so it needs no Redis or network. Prove the claim the prose makes
   with an assertion (`import assert from 'node:assert/strict'`), and assert shapes, not volatile
   values. Every assumed name a `run` fence uses needs a runtime value in the test's `inScope`.
+- **Signatures.** A fence that lists members of a type rather than statements, such as
+  `get<T>(key: string): Promise<T | null>`, is tagged `member-of="Cache"` (or the type it
+  documents): the real type must satisfy every documented member.
 - **Opting out.** Tag the fence `skip="<one-line reason>"`. Use it only for an example that cannot
   compile, such as a deliberately wrong snippet, and never to get a stale example past the check.
 

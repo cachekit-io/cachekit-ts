@@ -33,6 +33,7 @@ const fences = DOCS.flatMap((doc) => extractFences(doc, readFileSync(resolve(pkg
 const diagnostics = checkFences(fences, {
   dir: here,
   ambient: resolve(here, 'ambient.ts'),
+  typesFrom: '@cachekit-io/cachekit',
   compilerOptions: {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,

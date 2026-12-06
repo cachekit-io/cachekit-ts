@@ -1,8 +1,9 @@
 /**
  * Finds the TypeScript code fences in a Markdown or MDX file and type-checks
  * them with the compiler API, so a documentation example that stops compiling
- * fails `pnpm test`. CONTRIBUTING.md ("Documentation examples") documents the
- * fence tags this reads.
+ * fails the test run. The repository's CONTRIBUTING.md documents the fence
+ * tags this reads. cachekit-ts and the docs site carry identical copies of
+ * this file: change both together.
  *
  * Off-the-shelf tools were tried first and do not fit these docs:
  * vite-plugin-doctest transforms `.md` only, rejects static `import` in a
@@ -22,6 +23,11 @@ export interface Fence {
   run: boolean;
   /** The `skip="…"` reason, when the fence opts out of checking. */
   skip?: string;
+  /**
+   * The `member-of="Type"` type, when the fence documents members of a type
+   * (signatures, not statements): the real type must satisfy them.
+   */
+  memberOf?: string;
 }
 
 const LANGS = new Set(['ts', 'typescript']);
@@ -49,7 +55,20 @@ export function extractFences(file: string, text: string): Fence[] {
     if (/\bskip\b/.test(meta) && !skip) {
       throw new Error(`${file}:${start + 1}: skip needs a reason, as skip="…"`);
     }
-    fences.push({ file, line: start + 1, code: body.join('\n'), run: /\brun\b/.test(meta), skip });
+    const memberOf = /\bmember-of="([^"]+)"/.exec(meta)?.[1];
+    if (/\bmember-of\b/.test(meta) && !/^[A-Za-z_$][\w$]*$/.test(memberOf ?? '')) {
+      throw new Error(`${file}:${start + 1}: member-of needs a type name, as member-of="Cache"`);
+    }
+    const run = /\brun\b/.test(meta);
+    if (run && memberOf) throw new Error(`${file}:${start + 1}: a member-of fence cannot run`);
+    fences.push({
+      file,
+      line: start + 1,
+      code: body.join('\n'),
+      run,
+      skip,
+      memberOf,
+    });
   }
   return fences;
 }
@@ -69,6 +88,29 @@ export interface CheckOptions {
    * `.d.ts`: with skipLibCheck on, an error in a `.d.ts` is never reported.
    */
   ambient: string;
+  /** The module a `member-of` type is imported from. */
+  typesFrom: string;
+}
+
+// Lines checkFences puts above a `member-of` fence's code.
+const MEMBER_PREFIX_LINES = 2;
+
+/** The module source a fence is compiled as. */
+function fenceSource(fence: Fence, typesFrom: string): string {
+  // `export {}` makes each fence a module, so a fence's own `const cache`
+  // shadows the ambient one instead of clashing with it.
+  if (!fence.memberOf) return `${fence.code}\nexport {};\n`;
+  // The documented members form a type the real one must be assignable to:
+  // a renamed method, a dropped one or a changed parameter type fails.
+  return [
+    `import type { ${fence.memberOf} as __Actual } from '${typesFrom}';`,
+    'type __Documented = {',
+    fence.code,
+    '};',
+    'declare const __actual: __Actual;',
+    'export const __check: __Documented = __actual;',
+    '',
+  ].join('\n');
 }
 
 /**
@@ -84,9 +126,7 @@ export function checkFences(
   fences.forEach((fence, index) => {
     const name = fenceFileName(options.dir, fence, index);
     files.set(name, index);
-    // `export {}` makes each fence a module, so a fence's own `const cache`
-    // shadows the ambient one instead of clashing with it.
-    sources.set(name, `${fence.code}\nexport {};\n`);
+    sources.set(name, fenceSource(fence, options.typesFrom));
   });
 
   const host = ts.createCompilerHost(options.compilerOptions, true);
@@ -132,10 +172,13 @@ export function checkFences(
       continue;
     }
     const fence = fences[index];
-    const { line } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
-    result
-      .get(index)!
-      .push(`${fence.file}:${fence.line + 1 + line}: TS${diagnostic.code}: ${message}`);
+    let { line } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
+    if (fence.memberOf) line -= MEMBER_PREFIX_LINES;
+    const codeLines = fence.code.split('\n').length;
+    // A line outside the fence's code (the member-of wrapper) is reported on
+    // the opening fence line.
+    const at = line >= 0 && line < codeLines ? fence.line + 1 + line : fence.line;
+    result.get(index)!.push(`${fence.file}:${at}: TS${diagnostic.code}: ${message}`);
   }
   return result;
 }
