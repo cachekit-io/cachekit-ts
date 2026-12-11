@@ -7,7 +7,7 @@
 Backend-agnostic caching for TypeScript/Node.js — works with Redis, Memcached, File, Workers KV, or CacheKit Cloud.
 
 > [!NOTE]
-> **Status: beta** — CacheKit is in closed beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases.
+> **Status: beta** — This SDK is open source and in beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases. CacheKit Cloud, the hosted service, is in closed beta: sign-up is by waitlist at [dash.cachekit.io](https://dash.cachekit.io).
 
 > [!WARNING]
 > **Upgrading**: breaking changes are in the [changelog](https://github.com/cachekit-io/cachekit-ts/blob/main/packages/cachekit/CHANGELOG.md). Entries an older release wrote to an encrypted cache (`secure`, `io` with `encryption`, or `createCache()` with `encryption`) that has no `tenantId`, or whose backend keeps a non-empty `keyPrefix`, no longer authenticate. Once no old instance is still writing, delete those entries, or move to a fresh `keyPrefix` where your backend takes one. Do not wait out the TTL: until such an entry expires or is overwritten, every read of it is a miss (an `EncryptionError` where graceful degradation is off), and an entry without a TTL never expires.
