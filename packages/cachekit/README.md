@@ -46,7 +46,7 @@ const getUser = cache.wrap(
 );
 
 // Cached - computes on first call, returns from cache after
-const user = await getUser(123);
+const profile = await getUser(123);
 
 // Cleanup
 await cache.close();
@@ -274,11 +274,14 @@ the type you stored. As with a size rejection, graceful degradation absorbs that
 error: `set()` resolves and nothing is stored, and the logger gets the same
 `[cachekit] set rejected` line. Store the bytes and rebuild the type on read:
 
-```typescript
+```typescript run
+import assert from 'node:assert/strict';
+
 await cache.set('embedding', new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength));
 const bytes = await cache.get<Uint8Array>('embedding');
 // Copy first: the result can be an unaligned view into a larger buffer.
 const restored = bytes && new Float32Array(new Uint8Array(bytes).buffer);
+assert.deepEqual(restored, vec);
 ```
 
 In auto mode, function arguments are different: keys are hashed, never decoded,
@@ -1109,10 +1112,18 @@ envelope are unchanged (secure caches store only ciphertext), and both plug
 into `createCache` or any intent via `backend:`:
 
 ```typescript
-import { createCache, workersKV, workersCacheAPI } from '@cachekit-io/cachekit/workers';
+import {
+  createCache,
+  workersKV,
+  workersCacheAPI,
+  type WorkersCache,
+} from '@cachekit-io/cachekit/workers';
 
-// Inside your fetch handler (env bindings arrive per-request; create the
-// cache lazily once per isolate, as above):
+// One of each per isolate, as above.
+let cache: WorkersCache | null = null;
+let popCache: WorkersCache | null = null;
+
+// Inside your fetch handler (env bindings arrive per request):
 
 // Workers KV: globally replicated, eventually consistent.
 cache ??= createCache.production({
