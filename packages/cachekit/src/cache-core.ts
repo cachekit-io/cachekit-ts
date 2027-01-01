@@ -1548,21 +1548,13 @@ export class CacheImpl implements SecureCache {
     // alone, counted from when set resolved. Undefined when the backend
     // reported no `freshFor` and either no valid `receivedAt` or `ttl` is 0
     // or less.
-    // An SWR refresh looks again on every attempt: on Workers a newer write can
-    // land while a failed attempt backs off.
-    let overtaken = false;
-    const writeL2 = async (): Promise<number | undefined> => {
-      if (refresh?.superseded) {
-        overtaken = true;
-        return undefined;
-      }
-      return freshUntil(
+    const writeL2 = async (): Promise<number | undefined> =>
+      freshUntil(
         staleTtl > 0
           ? await this.backend.setWithStaleTtl!(key, data, ttl, staleTtl)
           : await this.backend.set(key, data, ttl),
         ttl
       );
-    };
 
     // A stale-grace revalidation never fills L1 (its l1Mode is skip), and may
     // be dropped: the stale entry still serves.
@@ -1634,38 +1626,61 @@ export class CacheImpl implements SecureCache {
     // the L1 copy at it (API-103), here and on the refresh path through the
     // returned L1Write. A write degradation absorbed got no response: its copy
     // keeps the TTL, counted from the L1 write (API-36).
-    let until: number | undefined;
+    let until: number | null | undefined;
+    const send = (): Promise<number | null | undefined> =>
+      refresh ? this.sendRefresh(key, refresh, writeL2) : this.run('set', key, undefined, writeL2);
     // On Node a key with an op in flight queues too: two concurrent PUTs can
     // be answered out of order, and the older value's late fill would leave
     // L1 older than L2.
     if (this.keyTails.has(key) || (!this.swrRequiresWaitUntil && this.keysInFlight.has(key))) {
       await this.inKeyOrder(key, async () => {
-        // Checked here, after the wait, and before `run`: a skipped write is
-        // neither a stored one in the metrics nor a success for the breaker.
-        if (refresh?.superseded) {
-          overtaken = true;
-          return;
-        }
-        until = await this.run('set', key, undefined, writeL2);
-        if (l1Mode === 'fill') this.fillL1(key, l1Write, ttl, namespace, until);
+        until = await send();
+        if (l1Mode === 'fill') this.fillL1(key, l1Write, ttl, namespace, until ?? undefined);
       });
-    } else if (refresh?.superseded) {
-      return null;
     } else {
       // An idle key: what inKeyOrder does for it, inline. Every plain set()
       // takes this path, and inKeyOrder's closure and promise chain were most
       // of what per-key ordering added to it, so the two lines above repeat.
-      const written = this.run('set', key, undefined, writeL2);
+      const written = send();
       this.enterInFlight(key, written);
       try {
         until = await written;
-        if (l1Mode === 'fill') this.fillL1(key, l1Write, ttl, namespace, until);
+        if (l1Mode === 'fill') this.fillL1(key, l1Write, ttl, namespace, until ?? undefined);
       } finally {
         this.leaveInFlight(key);
       }
     }
-    if (overtaken) return null;
+    if (until === null) return null;
     return until === undefined ? l1Write : { ...l1Write, freshUntil: until };
+  }
+
+  /**
+   * `run` for an SWR refresh's L2 write: resolves null, having sent nothing
+   * more, once a newer write superseded `refresh`. Checked before every
+   * attempt, not once: on Workers a newer write can land while a failed
+   * attempt backs off. The skip leaves as a `permanent` error from outside
+   * `instrument`, so it is not retried, counts as no operation, and is neither
+   * a success nor a failure to the breaker: nothing was sent to judge it by.
+   */
+  private async sendRefresh<T>(
+    key: string,
+    refresh: InFlightRefresh,
+    writeL2: () => Promise<T>
+  ): Promise<T | null | undefined> {
+    let skipped = false;
+    try {
+      const sent = await this.execute<T | undefined>(async () => {
+        if (refresh.superseded) {
+          skipped = true;
+          throw new BackendError('Refresh superseded by a newer write', 'permanent');
+        }
+        return this.instrument('set', key, writeL2);
+      }, undefined);
+      return skipped ? null : sent;
+    } catch (error) {
+      if (skipped) return null; // degradation is off
+      throw error;
+    }
   }
 
   /**

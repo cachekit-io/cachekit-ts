@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, assert, afterEach, vi } from 'vitest';
 import { Counter, Gauge, Registry } from 'prom-client';
 import { createCache } from './cache.js';
 import { CacheImpl } from './cache-core.js';
@@ -79,15 +79,14 @@ describe('Cache metrics wiring', () => {
       });
       const background: Promise<unknown>[] = [];
       let calls = 0;
-      const fn = (cache as CacheImpl)
-        .withExecutionContext({ waitUntil: (p) => void background.push(p) })
-        .wrap(
-          async () => {
-            if (++calls === 2) await gate;
-            return calls;
-          },
-          { namespace, ttl: 60 }
-        );
+      assert(cache instanceof CacheImpl);
+      const fn = cache.withExecutionContext({ waitUntil: (p) => void background.push(p) }).wrap(
+        async () => {
+          if (++calls === 2) await gate;
+          return calls;
+        },
+        { namespace, ttl: 60 }
+      );
       await fn(); // the cold miss: set 1
       await fn(); // starts the refresh
 
@@ -110,6 +109,70 @@ describe('Cache metrics wiring', () => {
 
       const sets = { operation: 'set', status: 'success' };
       expect(await metricValue(registry, 'cachekit_operations_total', sets)).toBe(2);
+    }
+  );
+
+  it.each([true, false])(
+    'an SWR refresh superseded between attempts is no success to the metrics or a half-open breaker (degradation: %s)',
+    async (degradation) => {
+      const logs: string[] = [];
+      setLogger((message) => logs.push(message));
+      const registry = new Registry();
+      const backend = new InMemoryBackend();
+      const cache = makeCache(registry, {
+        backend,
+        l1: { swrEnabled: true, swrThresholdRatio: 2 },
+        reliability: {
+          degradation,
+          circuitBreaker: { failureThreshold: 1, successThreshold: 1, timeout: 1 },
+          retry: { maxAttempts: 2, baseDelay: 50, jitter: false },
+        },
+      });
+      const namespace = 'metrics:backoff';
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const background: Promise<unknown>[] = [];
+      let calls = 0;
+      assert(cache instanceof CacheImpl);
+      const fn = cache.withExecutionContext({ waitUntil: (p) => void background.push(p) }).wrap(
+        async () => {
+          if (++calls === 2) await gate;
+          return calls;
+        },
+        { namespace, ttl: 60 }
+      );
+      await fn(); // the cold miss: success 1
+      await fn(); // starts the refresh
+
+      const put = backend.set.bind(backend);
+      const set = vi.spyOn(backend, 'set').mockRejectedValue(new Error('down'));
+      await cache.set('ns:other', 1).catch(() => {}); // errors 1 and 2 open the breaker
+      await new Promise((resolve) => setTimeout(resolve, 10)); // it is due to go half-open
+      release(); // the refresh is the probe; its first attempt is error 3
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+
+      let land!: () => void;
+      const landed = new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      set.mockImplementation(async (...args) => {
+        await landed;
+        return put(...args);
+      });
+      const newer = cache.set(generateKey(namespace, []), 999, { ttl: 60, namespace });
+      await Promise.all(background); // the refresh gave up; the newer set() is held
+      const count = (status: string) =>
+        metricValue(registry, 'cachekit_operations_total', { operation: 'set', status });
+      expect(await count('success')).toBe(1);
+      expect(await count('error')).toBe(3);
+      expect(await metricValue(registry, 'cachekit_circuit_breaker_state')).toBe(0.5); // half-open
+      expect(logs.filter((line) => line.includes('refresh failed'))).toEqual([]);
+
+      land();
+      await newer;
+      expect(await count('success')).toBe(2);
     }
   );
 

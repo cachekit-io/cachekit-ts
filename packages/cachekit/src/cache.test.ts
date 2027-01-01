@@ -1435,7 +1435,8 @@ describe('Cache Integration', () => {
         });
         // Node needs no waitUntil; binding one here shows when the refresh settles.
         const background: Promise<unknown>[] = [];
-        const bound = (cache as CacheImpl).withExecutionContext({
+        assert(cache instanceof CacheImpl);
+        const bound = cache.withExecutionContext({
           waitUntil: (p) => void background.push(p),
         });
         let calls = 0;
@@ -1559,7 +1560,8 @@ describe('Cache Integration', () => {
         const background: Promise<unknown>[] = [];
         const namespace = 'swr:late-start';
         let calls = 0;
-        const fn = (cache as CacheImpl)
+        assert(cache instanceof CacheImpl);
+        const fn = cache
           .withExecutionContext({ waitUntil: (p) => void background.push(p) })
           .wrap(async () => ({ gen: ++calls }), { namespace, ttl: 60 });
         const key = generateKey(namespace, []);
