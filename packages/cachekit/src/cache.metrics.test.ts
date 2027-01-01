@@ -1,9 +1,11 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Counter, Gauge, Registry } from 'prom-client';
 import { createCache } from './cache.js';
+import { CacheImpl } from './cache-core.js';
 import { ConfigurationError } from './errors.js';
 import { CacheMetrics } from './metrics/prometheus.js';
 import { setLogger } from './logger.js';
+import { generateKey } from './serialization/key-generator.js';
 import type { SecureCache } from './types/cache.js';
 import type { Backend } from './backends/types.js';
 import { InMemoryBackend, metricValue } from '../test/fixtures/metrics.js';
@@ -60,6 +62,56 @@ describe('Cache metrics wiring', () => {
     await Promise.all(caches.splice(0).map((c) => c.close()));
     setLogger(null);
   });
+
+  it.each(['landed', 'still in flight'])(
+    'an SWR refresh skipped for a newer set() (%s) counts no set operation',
+    async (state) => {
+      const registry = new Registry();
+      const backend = new InMemoryBackend();
+      const cache = makeCache(registry, {
+        backend,
+        l1: { swrEnabled: true, swrThresholdRatio: 2 },
+      });
+      const namespace = 'metrics:overtaken';
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const background: Promise<unknown>[] = [];
+      let calls = 0;
+      const fn = (cache as CacheImpl)
+        .withExecutionContext({ waitUntil: (p) => void background.push(p) })
+        .wrap(
+          async () => {
+            if (++calls === 2) await gate;
+            return calls;
+          },
+          { namespace, ttl: 60 }
+        );
+      await fn(); // the cold miss: set 1
+      await fn(); // starts the refresh
+
+      let land!: () => void;
+      const landed = new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      if (state === 'landed') land();
+      const put = backend.set.bind(backend);
+      vi.spyOn(backend, 'set').mockImplementation(async (...args) => {
+        await landed;
+        return put(...args);
+      });
+      const newer = cache.set(generateKey(namespace, []), 999, { ttl: 60, namespace }); // set 2
+      if (state === 'landed') await newer;
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 20)); // the refresh reaches its write
+      land();
+      await Promise.all([newer, ...background]);
+
+      const sets = { operation: 'set', status: 'success' };
+      expect(await metricValue(registry, 'cachekit_operations_total', sets)).toBe(2);
+    }
+  );
 
   it('records misses and get operations', async () => {
     const registry = new Registry();

@@ -64,16 +64,34 @@ export function boundedL1TtlMs(ttlSeconds: number, freshUntil?: number): number 
 /**
  * Callback for persisting refreshed values to L2 cache. Returns the payload
  * L1 should hold for the entry, or null when the write produced nothing L1 may
- * hold: a value that failed to serialize, which no cache path stores, or a
- * secure cache whose value failed to compress or encrypt — no ciphertext to
- * store, and the refresh must not fall back to the plaintext it computed. A
- * degraded or breaker-skipped L2 write still returns ciphertext.
+ * hold: a value a newer write of the key superseded, a value that failed to
+ * serialize, which no cache path stores, or a secure cache whose value failed
+ * to compress or encrypt — no ciphertext to store, and the refresh must not
+ * fall back to the plaintext it computed. A degraded or breaker-skipped L2
+ * write still returns ciphertext.
  */
 export type PersistCallback<T> = (
   key: string,
   value: T,
   options: RefreshOptions
 ) => Promise<L1Write | null>;
+
+/**
+ * The refreshes of one key in flight since its last write, marked when a
+ * newer write overtakes them (see BackgroundRefreshManager.supersede).
+ */
+export interface InFlightRefresh {
+  superseded: boolean;
+  /** Refreshes sharing this record: a second can start once the first's marker lapses. */
+  count: number;
+}
+
+/**
+ * In-flight refresh records kept beyond the configured refresh limit. Only
+ * refreshes that never settle (workerd cancelled them, or the wrapped function
+ * hangs) build up that far.
+ */
+const MAX_UNSETTLED_REFRESHES = 1024;
 
 /**
  * Manages stale-while-revalidate (SWR) background refreshes.
@@ -88,6 +106,51 @@ export type PersistCallback<T> = (
  */
 export class BackgroundRefreshManager {
   private closed = false;
+  /** Per key, its refreshes in flight that no newer write has overtaken, oldest first. */
+  private readonly inFlight = new Map<string, InFlightRefresh>();
+  private readonly maxInFlight: number;
+
+  /** @param maxConcurrentRefreshes - L1's limit on refreshes in flight */
+  constructor(maxConcurrentRefreshes = 0) {
+    this.maxInFlight = maxConcurrentRefreshes + MAX_UNSETTLED_REFRESHES;
+  }
+
+  /**
+   * Record that a refresh of `key` starts. Pass the record to scheduleRefresh,
+   * which ends it; the persist callback reads `superseded` before it sends.
+   *
+   * L1's version token cannot answer that question for L2. It moves without a
+   * newer write (an eviction, or a refill from L2 after one), and a delete()
+   * of a key L1 already evicted leaves it where the eviction did.
+   */
+  begin(key: string): InFlightRefresh {
+    const refresh = this.inFlight.get(key) ?? { superseded: false, count: 0 };
+    refresh.count++;
+    // Re-inserted, so the oldest record is the one least likely to be running.
+    this.inFlight.delete(key);
+    if (this.inFlight.size >= this.maxInFlight) {
+      // Untracked, a refresh could overwrite a newer write unseen, so it loses
+      // its L2 write instead.
+      const [oldest] = this.inFlight.keys();
+      if (oldest !== undefined) this.supersede(oldest);
+    }
+    this.inFlight.set(key, refresh);
+    return refresh;
+  }
+
+  /** A newer write or delete of `key`: its refreshes in flight must not reach L2. */
+  supersede(key: string): void {
+    // Most writes find no refresh in flight at all; skip hashing the key then.
+    if (this.inFlight.size === 0) return;
+    const refresh = this.inFlight.get(key);
+    if (refresh === undefined) return;
+    refresh.superseded = true;
+    this.inFlight.delete(key);
+  }
+
+  private end(key: string, refresh: InFlightRefresh): void {
+    if (--refresh.count === 0 && !refresh.superseded) this.inFlight.delete(key);
+  }
 
   /**
    * Schedule a background refresh for a cache key.
@@ -105,6 +168,7 @@ export class BackgroundRefreshManager {
    *   current request (Workers ctx.waitUntil). Without it the refresh is
    *   fire-and-forget, which is only safe on platforms that never cancel
    *   pending work (Node).
+   * @param inFlight - The refresh's record from begin(), ended when it settles
    */
   scheduleRefresh<T>(
     key: string,
@@ -113,7 +177,8 @@ export class BackgroundRefreshManager {
     versionToken: number,
     l1Cache: L1Cache | null,
     persistToL2: PersistCallback<T>,
-    waitUntil?: WaitUntil
+    waitUntil?: WaitUntil,
+    inFlight?: InFlightRefresh
   ): void {
     // Background refresh. Note computeFn is invoked synchronously here (the
     // async body runs to its first await on invocation) — on workerd that
@@ -128,9 +193,10 @@ export class BackgroundRefreshManager {
 
         const result = await computeFn();
 
-        // Update L2 FIRST (before version check). The write hands back what L1
-        // should hold — for a secure cache the ciphertext it just produced,
-        // never the plaintext `result` computed above.
+        // Update L2 FIRST (before L1's version check); the callback sends
+        // nothing once a newer write superseded `inFlight`. The write hands
+        // back what L1 should hold — for a secure cache the ciphertext it just
+        // produced, never the plaintext `result` computed above.
         const persisted = await persistToL2(key, result, options);
 
         // Then complete L1 refresh with version check
@@ -139,10 +205,10 @@ export class BackgroundRefreshManager {
           if (!persisted) {
             // Nothing storable came back — the value could not be serialized,
             // compressed or encrypted (an encode rejection, nonce exhausted,
-            // manager disposed). Not cancelRefresh: the stale entry's
-            // expiresAt is untouched, so the next read would re-arm the
-            // refresh, and the one after that, hammering the origin for the
-            // rest of the TTL. deferRefresh frees the refresh slot but holds
+            // manager disposed), or a newer write superseded it. Not
+            // cancelRefresh: the stale entry's expiresAt is untouched, so the
+            // next read would re-arm the refresh, and the one after that,
+            // hammering the origin for the rest of the TTL. deferRefresh frees the refresh slot but holds
             // the key off for SWR_REFRESH_MARKER_TTL_MS: one retry per key
             // per minute.
             l1Cache.deferRefresh(key, versionToken);
@@ -173,6 +239,8 @@ export class BackgroundRefreshManager {
         if (l1Cache) {
           l1Cache.cancelRefresh(key);
         }
+      } finally {
+        if (inFlight) this.end(key, inFlight);
       }
     })();
 

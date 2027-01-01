@@ -22,6 +22,7 @@ import {
   boundedL1TtlMs,
   type WaitUntil,
   type L1Write,
+  type InFlightRefresh,
 } from './cache/background-refresh.js';
 import {
   decodeCounted,
@@ -601,7 +602,7 @@ export class CacheImpl implements SecureCache {
     this.degradationEnabled = options.reliability?.degradation !== false;
 
     // Initialize background refresh manager (SWR)
-    this.backgroundRefresh = new BackgroundRefreshManager();
+    this.backgroundRefresh = new BackgroundRefreshManager(options.l1?.maxConcurrentRefreshes);
     this.swrRequiresWaitUntil = runtime.swrRequiresWaitUntil ?? false;
     this.setUnrefTimeout = runtime.setUnrefTimeout;
 
@@ -1417,7 +1418,8 @@ export class CacheImpl implements SecureCache {
    * store the ciphertext this produced instead of the caller's plaintext.
    * Null when the value failed to encode, when an encrypted cache
    * produced no ciphertext, when a Workers SWR refresh is skipped because
-   * the key has a write pending (see below), and when a revalidation write
+   * the key has a write pending (see below), when a newer write superseded
+   * `refresh` (an SWR refresh's record), and when a revalidation write
    * is dropped (see queueRevalidationWrite). A positive `staleTtl` (a
    * stale-grace wrap, checked at wrap time) rides the write as the server's
    * stale window.
@@ -1434,7 +1436,8 @@ export class CacheImpl implements SecureCache {
     interop: boolean,
     l1Mode: L1Mode = 'fill',
     staleTtl = 0,
-    deferred?: DeferredWrite
+    deferred?: DeferredWrite,
+    refresh?: InFlightRefresh
   ): Promise<L1Write | null> {
     this.ensureNotClosed();
 
@@ -1496,6 +1499,11 @@ export class CacheImpl implements SecureCache {
       return null;
     }
 
+    // From here on this write is the key's newer one. Marked before the encrypt,
+    // which suspends on Workers, and not only once the write lands (fillL1):
+    // Workers does not wait for it, so a refresh about to send must see it now.
+    if (!refresh) this.backgroundRefresh.supersede(key);
+
     // Compress (ByteStorage envelope, before encryption) and encrypt before
     // the executor too: an open breaker rejects before the write closure runs,
     // so the bytes L1 keeps must exist before `run`. A pack or encrypt failure
@@ -1540,13 +1548,21 @@ export class CacheImpl implements SecureCache {
     // alone, counted from when set resolved. Undefined when the backend
     // reported no `freshFor` and either no valid `receivedAt` or `ttl` is 0
     // or less.
-    const writeL2 = async (): Promise<number | undefined> =>
-      freshUntil(
+    // An SWR refresh looks again on every attempt: on Workers a newer write can
+    // land while a failed attempt backs off.
+    let overtaken = false;
+    const writeL2 = async (): Promise<number | undefined> => {
+      if (refresh?.superseded) {
+        overtaken = true;
+        return undefined;
+      }
+      return freshUntil(
         staleTtl > 0
           ? await this.backend.setWithStaleTtl!(key, data, ttl, staleTtl)
           : await this.backend.set(key, data, ttl),
         ttl
       );
+    };
 
     // A stale-grace revalidation never fills L1 (its l1Mode is skip), and may
     // be dropped: the stale entry still serves.
@@ -1606,12 +1622,14 @@ export class CacheImpl implements SecureCache {
     // publish a newer value that this fill then overwrites. The SWR refresh
     // path passes l1Mode refresh
     // and writes L1 only through completeRefresh, whose version token discards
-    // the refresh if an explicit write or invalidation landed meanwhile — the
-    // guard is authoritative for L1 ONLY. The backend.set above is
-    // unconditional last-write-wins: an interleaved explicit set() survives in
-    // L1 but is overwritten in L2 by the refresh's value until the entry next
-    // expires or refreshes (a conditional L2 write would need CAS the Backend
-    // contract doesn't have).
+    // the refresh if an explicit write or invalidation landed meanwhile. For
+    // L2, a refresh that a newer write of the key in this process overtook
+    // while it computed or waited its turn sends nothing (`refresh`). What
+    // remains: on Workers, where ops of a key are not ordered, a write issued
+    // once the refresh's PUT is out, or in flight since before the refresh
+    // started, can still land on either side of it. And a write from another
+    // process is invisible here: between processes L2 stays last-write-wins (a
+    // conditional L2 write would need CAS the Backend contract doesn't have).
     // A write that got a success response carrying the store's bound caps
     // the L1 copy at it (API-103), here and on the refresh path through the
     // returned L1Write. A write degradation absorbed got no response: its copy
@@ -1622,9 +1640,17 @@ export class CacheImpl implements SecureCache {
     // L1 older than L2.
     if (this.keyTails.has(key) || (!this.swrRequiresWaitUntil && this.keysInFlight.has(key))) {
       await this.inKeyOrder(key, async () => {
+        // Checked here, after the wait, and before `run`: a skipped write is
+        // neither a stored one in the metrics nor a success for the breaker.
+        if (refresh?.superseded) {
+          overtaken = true;
+          return;
+        }
         until = await this.run('set', key, undefined, writeL2);
         if (l1Mode === 'fill') this.fillL1(key, l1Write, ttl, namespace, until);
       });
+    } else if (refresh?.superseded) {
+      return null;
     } else {
       // An idle key: what inKeyOrder does for it, inline. Every plain set()
       // takes this path, and inKeyOrder's closure and promise chain were most
@@ -1638,6 +1664,7 @@ export class CacheImpl implements SecureCache {
         this.leaveInFlight(key);
       }
     }
+    if (overtaken) return null;
     return until === undefined ? l1Write : { ...l1Write, freshUntil: until };
   }
 
@@ -1654,6 +1681,9 @@ export class CacheImpl implements SecureCache {
     until?: number
   ): void {
     if (!this.l1) return;
+    // Again, now that it landed: a refresh that started while this write was in
+    // flight read the entry it replaces. L1 discards that one too.
+    this.backgroundRefresh.supersede(key);
     const ttlMs = boundedL1TtlMs(ttl, until);
     if (ttlMs === null) this.l1.delete(key);
     else this.l1.set(key, l1Write.l1, ttlMs, namespace, l1Write.serializedSize, l1Write.count);
@@ -1910,12 +1940,15 @@ export class CacheImpl implements SecureCache {
     // write still fills L1 (setEntry), so an L1 eviction gated on L2 success
     // would serve the deleted value for its full TTL. Not before: get()
     // refills L1 from L2 unguarded, so evicting first lets a concurrent read
-    // put the old value back before the backend delete lands.
+    // put the old value back before the backend delete lands. A refresh in
+    // flight is superseded at both ends: see setEntry and fillL1.
+    this.backgroundRefresh.supersede(key);
     try {
       return await this.inKeyOrder(key, () =>
         this.run('delete', key, false, () => this.backend.delete(key))
       );
     } finally {
+      this.backgroundRefresh.supersede(key);
       if (this.l1) {
         this.l1.invalidateByKey(key);
         this.publishL1Stats();
@@ -2170,6 +2203,7 @@ export class CacheImpl implements SecureCache {
             if (decoded !== null) {
               // Trigger background refresh if needed
               if (swrResult.shouldRefresh) {
+                const refresh = this.backgroundRefresh.begin(cacheKey);
                 this.backgroundRefresh.scheduleRefresh(
                   cacheKey,
                   () => fn(...args),
@@ -2189,9 +2223,12 @@ export class CacheImpl implements SecureCache {
                       { ttl: opts.ttl, namespace: opts.namespace },
                       interop,
                       'refresh',
-                      staleTtl
+                      staleTtl,
+                      undefined,
+                      refresh
                     ),
-                  waitUntil
+                  waitUntil,
+                  refresh
                 );
               }
               // Hold the entry for the memo's next call (see above). A call the
@@ -2785,8 +2822,10 @@ export class CacheImpl implements SecureCache {
     // write of the key this process started before the call.
     if (level === 'params' && options?.key) {
       const key = options.key;
+      this.backgroundRefresh.supersede(key); // at both ends, as delete() does
       try {
         await this.inKeyOrder(key, () => this.backend.delete(key));
+        this.backgroundRefresh.supersede(key);
         // Evict again: a read while the delete waited (behind a pending
         // write, or on the network) can have refilled L1 from L2, as
         // delete() guards against by evicting after its L2 attempt.
