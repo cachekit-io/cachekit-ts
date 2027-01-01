@@ -1,9 +1,11 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, assert, afterEach, vi } from 'vitest';
 import { Counter, Gauge, Registry } from 'prom-client';
 import { createCache } from './cache.js';
+import { CacheImpl } from './cache-core.js';
 import { ConfigurationError } from './errors.js';
 import { CacheMetrics } from './metrics/prometheus.js';
 import { setLogger } from './logger.js';
+import { generateKey } from './serialization/key-generator.js';
 import type { SecureCache } from './types/cache.js';
 import type { Backend } from './backends/types.js';
 import { InMemoryBackend, metricValue } from '../test/fixtures/metrics.js';
@@ -59,6 +61,149 @@ describe('Cache metrics wiring', () => {
   afterEach(async () => {
     await Promise.all(caches.splice(0).map((c) => c.close()));
     setLogger(null);
+  });
+
+  it.each(['landed', 'still in flight'])(
+    'an SWR refresh skipped for a newer set() (%s) counts no set operation',
+    async (state) => {
+      const registry = new Registry();
+      const backend = new InMemoryBackend();
+      const cache = makeCache(registry, {
+        backend,
+        l1: { swrEnabled: true, swrThresholdRatio: 2 },
+      });
+      const namespace = 'metrics:overtaken';
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const background: Promise<unknown>[] = [];
+      let calls = 0;
+      assert(cache instanceof CacheImpl);
+      const fn = cache.withExecutionContext({ waitUntil: (p) => void background.push(p) }).wrap(
+        async () => {
+          if (++calls === 2) await gate;
+          return calls;
+        },
+        { namespace, ttl: 60 }
+      );
+      await fn(); // the cold miss: set 1
+      await fn(); // starts the refresh
+
+      let land!: () => void;
+      const landed = new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      if (state === 'landed') land();
+      const put = backend.set.bind(backend);
+      vi.spyOn(backend, 'set').mockImplementation(async (...args) => {
+        await landed;
+        return put(...args);
+      });
+      const newer = cache.set(generateKey(namespace, []), 999, { ttl: 60, namespace }); // set 2
+      if (state === 'landed') await newer;
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 20)); // the refresh reaches its write
+      land();
+      await Promise.all([newer, ...background]);
+
+      const sets = { operation: 'set', status: 'success' };
+      expect(await metricValue(registry, 'cachekit_operations_total', sets)).toBe(2);
+    }
+  );
+
+  it.each([true, false])(
+    'an SWR refresh superseded between attempts is no success to the metrics or a half-open breaker (degradation: %s)',
+    async (degradation) => {
+      const logs: string[] = [];
+      setLogger((message) => logs.push(message));
+      const registry = new Registry();
+      const backend = new InMemoryBackend();
+      const cache = makeCache(registry, {
+        backend,
+        l1: { swrEnabled: true, swrThresholdRatio: 2 },
+        reliability: {
+          degradation,
+          circuitBreaker: { failureThreshold: 1, successThreshold: 1, timeout: 1 },
+          retry: { maxAttempts: 2, baseDelay: 50, jitter: false },
+        },
+      });
+      const namespace = 'metrics:backoff';
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const background: Promise<unknown>[] = [];
+      let calls = 0;
+      assert(cache instanceof CacheImpl);
+      const fn = cache.withExecutionContext({ waitUntil: (p) => void background.push(p) }).wrap(
+        async () => {
+          if (++calls === 2) await gate;
+          return calls;
+        },
+        { namespace, ttl: 60 }
+      );
+      await fn(); // the cold miss: success 1
+      await fn(); // starts the refresh
+
+      const put = backend.set.bind(backend);
+      const set = vi.spyOn(backend, 'set').mockRejectedValue(new Error('down'));
+      await cache.set('ns:other', 1).catch(() => {}); // errors 1 and 2 open the breaker
+      await new Promise((resolve) => setTimeout(resolve, 10)); // it is due to go half-open
+      release(); // the refresh is the probe; its first attempt is error 3
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+
+      let land!: () => void;
+      const landed = new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      set.mockImplementation(async (...args) => {
+        await landed;
+        return put(...args);
+      });
+      const newer = cache.set(generateKey(namespace, []), 999, { ttl: 60, namespace });
+      await Promise.all(background); // the refresh gave up; the newer set() is held
+      const count = (status: string) =>
+        metricValue(registry, 'cachekit_operations_total', { operation: 'set', status });
+      expect(await count('success')).toBe(1);
+      expect(await count('error')).toBe(3);
+      expect(await metricValue(registry, 'cachekit_circuit_breaker_state')).toBe(0.5); // half-open
+      expect(logs.filter((line) => line.includes('refresh failed'))).toEqual([]);
+
+      land();
+      await newer;
+      expect(await count('success')).toBe(2);
+    }
+  );
+
+  it('a refresh write that fails, with degradation off, is reported and retried by the next read', async () => {
+    const logs: string[] = [];
+    setLogger((message) => logs.push(message));
+    const backend = new InMemoryBackend();
+    const cache = makeCache(new Registry(), {
+      backend,
+      l1: { swrEnabled: true, swrThresholdRatio: 2 },
+      reliability: { degradation: false, retry: { maxAttempts: 1 } },
+    });
+    const background: Promise<unknown>[] = [];
+    let calls = 0;
+    assert(cache instanceof CacheImpl);
+    const fn = cache
+      .withExecutionContext({ waitUntil: (p) => void background.push(p) })
+      .wrap(async () => ++calls, { namespace: 'metrics:refresh-down', ttl: 60 });
+    expect(await fn()).toBe(1); // the cold miss
+
+    const set = vi.spyOn(backend, 'set').mockRejectedValueOnce(new Error('down'));
+    expect(await fn()).toBe(1); // starts the refresh whose write fails
+    await Promise.all(background);
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(logs.filter((line) => line.includes('refresh failed'))).toHaveLength(1);
+
+    // Taken for a superseded refresh, it would hold the key off for a minute.
+    expect(await fn()).toBe(1); // still the stale entry; starts another refresh
+    await Promise.all(background);
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(await fn()).toBe(3);
   });
 
   it('records misses and get operations', async () => {

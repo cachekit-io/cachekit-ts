@@ -25,7 +25,8 @@
 
 import { describe, it, expect } from 'vitest';
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
-import { createCache, type Backend } from '../../src/workers/index.js';
+import { createCache, type Backend, type Cache } from '../../src/workers/index.js';
+import { BackendError } from '../../src/errors.js';
 import { generateKey } from '../../src/serialization/key-generator.js';
 
 /** In-memory Backend that counts writes, so L2 persistence is observable. */
@@ -196,6 +197,117 @@ describe('SWR via ctx.waitUntil inside workerd', () => {
     // version and rejects the stale result instead of resurrecting it.
     expect(await cache.get(cacheKey)).toEqual(newer);
 
+    await cache.close();
+  });
+
+  // Workers does not wait for a write of the key already in flight, so the
+  // refresh must see a newer one from the moment it is issued, not once it lands.
+  const newerWrites: Record<string, (cache: Cache, key: string) => Promise<unknown>> = {
+    'set()': (cache, key) => cache.set(key, { gen: 999 }, { ttl: 60, namespace: 'swr:l2-race' }),
+    'delete()': (cache, key) => cache.delete(key),
+    'invalidate("params")': (cache, key) => cache.invalidate('params', { key }),
+  };
+  it.each(
+    Object.keys(newerWrites).flatMap((op) => [
+      [op, 'landed'],
+      [op, 'still in flight'],
+    ])
+  )('a refresh still computing at a newer %s sends nothing to L2: %s', async (op, state) => {
+    const backend = memoryBackend();
+    const cache = createCache({ backend, defaultTtl: 60, l1: ALWAYS_STALE_L1 });
+    const ctx = createExecutionContext();
+    const namespace = 'swr:l2-race';
+    const cacheKey = generateKey(namespace, []);
+
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let calls = 0;
+    const fn = cache.withExecutionContext(ctx).wrap(
+      async () => {
+        calls++;
+        if (calls > 1) await refreshGate;
+        return { gen: calls };
+      },
+      { namespace, ttl: 60 }
+    );
+    expect(await fn()).toEqual({ gen: 1 });
+    expect(await fn()).toEqual({ gen: 1 }); // the refresh parks in its compute
+    expect(calls).toBe(2);
+
+    // The store applies the newer op at once; only its response is held back.
+    let land!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    const { set, delete: remove } = backend;
+    backend.set = async (...args) => {
+      backend.set = set;
+      await backend.set(...args);
+      await gate;
+    };
+    backend.delete = async (...args) => {
+      backend.delete = remove;
+      const existed = await backend.delete(...args);
+      await gate;
+      return existed;
+    };
+    if (state === 'landed') land();
+    const newer = newerWrites[op]!(cache, cacheKey);
+    if (state === 'landed') await newer;
+    const isSet = op === 'set()';
+    if (!isSet) backend.set = set; // only the newer op is held back
+
+    releaseRefresh();
+    await waitOnExecutionContext(ctx);
+    land();
+    await newer;
+
+    expect(backend.setCalls).toBe(isSet ? 2 : 1); // the refresh's PUT never went out
+    const l2View = createCache({ backend, defaultTtl: 60, l1: { enabled: false } });
+    expect(await l2View.get(cacheKey)).toEqual(isSet ? { gen: 999 } : null);
+    await l2View.close();
+    await cache.close();
+  });
+
+  it('a refresh whose first PUT failed does not retry over a set() that landed meanwhile', async () => {
+    const backend = memoryBackend();
+    const cache = createCache({
+      backend,
+      defaultTtl: 60,
+      l1: ALWAYS_STALE_L1,
+      reliability: { retry: { maxAttempts: 2, baseDelay: 100, jitter: false } },
+    });
+    const ctx = createExecutionContext();
+    const namespace = 'swr:retry-race';
+    const cacheKey = generateKey(namespace, []);
+    let calls = 0;
+    const fn = cache
+      .withExecutionContext(ctx)
+      .wrap(async () => ({ gen: ++calls }), { namespace, ttl: 60 });
+    expect(await fn()).toEqual({ gen: 1 });
+
+    const put = backend.set.bind(backend);
+    let failed!: () => void;
+    const firstAttempt = new Promise<void>((resolve) => {
+      failed = resolve;
+    });
+    backend.set = async () => {
+      backend.set = put;
+      failed();
+      throw new BackendError('unavailable', 'transient');
+    };
+    expect(await fn()).toEqual({ gen: 1 }); // starts the refresh
+    await firstAttempt; // it now backs off
+    await cache.set(cacheKey, { gen: 999 }, { ttl: 60, namespace });
+    const writes = backend.setCalls;
+    await waitOnExecutionContext(ctx);
+
+    expect(backend.setCalls).toBe(writes); // no second attempt
+    const l2View = createCache({ backend, defaultTtl: 60, l1: { enabled: false } });
+    expect(await l2View.get(cacheKey)).toEqual({ gen: 999 });
+    await l2View.close();
     await cache.close();
   });
 

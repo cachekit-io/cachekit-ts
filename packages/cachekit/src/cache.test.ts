@@ -1420,6 +1420,188 @@ describe('Cache Integration', () => {
       await swrCache.close();
     });
 
+    describe('a refresh still computing when a newer write of its key lands', () => {
+      /** A cache with one refresh parked in its compute until finish(). */
+      async function parkedRefresh(l1: { maxEntries?: number } = {}) {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const backend = new InMemoryBackend();
+        const cache = createCache({
+          backend,
+          defaultTtl: 60,
+          l1: { swrEnabled: true, swrThresholdRatio: 2, ...l1 },
+        });
+        // Node needs no waitUntil; binding one here shows when the refresh settles.
+        const background: Promise<unknown>[] = [];
+        assert(cache instanceof CacheImpl);
+        const bound = cache.withExecutionContext({
+          waitUntil: (p) => void background.push(p),
+        });
+        let calls = 0;
+        const fn = bound.wrap(
+          async () => {
+            calls++;
+            if (calls === 2) await gate;
+            return { gen: calls };
+          },
+          { namespace: 'swr:overtaken', ttl: 60 }
+        );
+        expect(await fn()).toEqual({ gen: 1 }); // cold miss
+        expect(await fn()).toEqual({ gen: 1 }); // stale hit, the refresh parks
+        expect(calls).toBe(2);
+
+        const key = generateKey('swr:overtaken', []);
+        return {
+          backend,
+          cache,
+          key,
+          finish: async () => {
+            release();
+            await Promise.all(background);
+          },
+          /** What another process reads: L2 alone. */
+          readL2: async () => {
+            const view = createCache({ backend, defaultTtl: 60, l1: { enabled: false } });
+            const value = await view.get(key);
+            await view.close();
+            return value;
+          },
+        };
+      }
+
+      it('a set() stays in L2', async () => {
+        const { cache, key, finish, readL2 } = await parkedRefresh();
+        await cache.set(key, { gen: 999 }, { ttl: 60, namespace: 'swr:overtaken' });
+        await finish();
+        expect(await readL2()).toEqual({ gen: 999 });
+        expect(await cache.get(key)).toEqual({ gen: 999 });
+        await cache.close();
+      });
+
+      it('a delete() leaves the key absent from L2', async () => {
+        const { cache, key, finish, readL2 } = await parkedRefresh();
+        await cache.delete(key);
+        await finish();
+        expect(await readL2()).toBeNull();
+        expect(await cache.get(key)).toBeNull();
+        await cache.close();
+      });
+
+      it('an invalidate("params") leaves the key absent from L2', async () => {
+        const { cache, key, finish, readL2 } = await parkedRefresh();
+        await cache.invalidate('params', { key });
+        await finish();
+        expect(await readL2()).toBeNull();
+        await cache.close();
+      });
+
+      it('an eviction from L1 is no newer write: the refresh still writes L2', async () => {
+        const { cache, finish, readL2 } = await parkedRefresh({ maxEntries: 1 });
+        await cache.set('other', 1); // evicts the refreshing key
+        await finish();
+        expect(await readL2()).toEqual({ gen: 2 });
+        await cache.close();
+      });
+
+      it('nor is a refill from L2 after the eviction, though it moves L1’s version', async () => {
+        const { cache, key, finish, readL2 } = await parkedRefresh({ maxEntries: 1 });
+        await cache.set('other', 1);
+        expect(await cache.get(key)).toEqual({ gen: 1 }); // back in L1, from L2
+        await finish();
+        expect(await readL2()).toEqual({ gen: 2 });
+        await cache.close();
+      });
+
+      it('a delete() after the eviction, which L1 has no entry to show for, still counts', async () => {
+        const { cache, key, finish, readL2 } = await parkedRefresh({ maxEntries: 1 });
+        await cache.set('other', 1);
+        await cache.delete(key);
+        await finish();
+        expect(await readL2()).toBeNull();
+        await cache.close();
+      });
+
+      it('a set() still in flight when the compute ends is waited for, then left alone', async () => {
+        const { backend, cache, key, finish, readL2 } = await parkedRefresh();
+        let land!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          land = resolve;
+        });
+        const put = backend.set.bind(backend);
+        const spy = vi.spyOn(backend, 'set').mockImplementation(async (...args) => {
+          await gate;
+          return put(...args);
+        });
+        const explicit = cache.set(key, { gen: 999 }, { ttl: 60, namespace: 'swr:overtaken' });
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+        const finished = finish();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        land();
+        await Promise.all([explicit, finished]);
+        expect(spy).toHaveBeenCalledTimes(1); // the refresh sent nothing
+        expect(await readL2()).toEqual({ gen: 999 });
+        await cache.close();
+      });
+    });
+
+    it.each(['set()', 'delete()', 'invalidate("params")'])(
+      'a refresh that starts while a newer %s is in flight does not reach L2',
+      async (op) => {
+        // L1 takes the newer op once it lands, so until then a read can still
+        // find the stale entry and start a refresh.
+        const backend = new InMemoryBackend();
+        const cache = createCache({
+          backend,
+          defaultTtl: 60,
+          l1: { swrEnabled: true, swrThresholdRatio: 2 },
+        });
+        const background: Promise<unknown>[] = [];
+        const namespace = 'swr:late-start';
+        let calls = 0;
+        assert(cache instanceof CacheImpl);
+        const fn = cache
+          .withExecutionContext({ waitUntil: (p) => void background.push(p) })
+          .wrap(async () => ({ gen: ++calls }), { namespace, ttl: 60 });
+        const key = generateKey(namespace, []);
+        expect(await fn()).toEqual({ gen: 1 });
+
+        let land!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          land = resolve;
+        });
+        const put = backend.set.bind(backend);
+        const remove = backend.delete.bind(backend);
+        const set = vi.spyOn(backend, 'set').mockImplementation(async (...args) => {
+          await gate;
+          return put(...args);
+        });
+        const del = vi.spyOn(backend, 'delete').mockImplementation(async (k) => {
+          await gate;
+          return remove(k);
+        });
+        const isSet = op === 'set()';
+        const newer = isSet
+          ? cache.set(key, { gen: 999 }, { ttl: 60, namespace })
+          : op === 'delete()'
+            ? cache.delete(key)
+            : cache.invalidate('params', { key });
+        await vi.waitFor(() => expect(isSet ? set : del).toHaveBeenCalledTimes(1));
+        // invalidate() also empties L1 up front; this read refills it from L2.
+        expect(await cache.get(key)).toEqual({ gen: 1 });
+        expect(await fn()).toEqual({ gen: 1 }); // stale hit, the refresh queues
+        expect(calls).toBe(2);
+        land();
+        await Promise.all([newer, ...background]);
+
+        const l2View = createCache({ backend, defaultTtl: 60, l1: { enabled: false } });
+        expect(await l2View.get(key)).toEqual(isSet ? { gen: 999 } : null);
+        await l2View.close();
+        await cache.close();
+      }
+    );
+
     it('a refresh whose value fails to encode leaves L1 alone on a plaintext cache', async () => {
       // A direct write and a cold miss store nothing for a value the encoder
       // rejects; the refresh must not be the one path that puts it in L1.

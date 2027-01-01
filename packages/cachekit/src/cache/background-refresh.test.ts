@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vite
 import {
   BackgroundRefreshManager,
   boundedL1TtlMs,
+  type InFlightRefresh,
   type PersistCallback,
 } from './background-refresh.js';
 import { L1Cache } from '../l1/lru-cache.js';
@@ -297,6 +298,67 @@ describe('BackgroundRefreshManager', () => {
 
       // Should not have computed
       expect(computeFn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('begin / supersede', () => {
+    const schedule = (key: string, refresh: InFlightRefresh, compute: () => Promise<unknown>) =>
+      new Promise<void>((resolve) => {
+        manager.scheduleRefresh(
+          key,
+          compute,
+          { ttl: 60, namespace: 'test' },
+          0,
+          null,
+          persistToL2,
+          (settled) => void settled.then(() => resolve()),
+          refresh
+        );
+      });
+
+    it('marks a refresh in flight on that key only, and not one that starts later', () => {
+      const overtaken = manager.begin('key1');
+      const other = manager.begin('key2');
+      manager.supersede('key1');
+      expect(overtaken.superseded).toBe(true);
+      expect(other.superseded).toBe(false);
+      expect(manager.begin('key1').superseded).toBe(false);
+    });
+
+    it('keeps tracking a key’s second refresh after the first settles', async () => {
+      const first = manager.begin('key1');
+      const second = manager.begin('key1'); // the first outlived its marker
+      await schedule('key1', first, async () => 'v');
+      manager.supersede('key1');
+      expect(second.superseded).toBe(true);
+    });
+
+    it('a superseded refresh that settles leaves a later one’s record alone', async () => {
+      const first = manager.begin('key1');
+      manager.supersede('key1');
+      const second = manager.begin('key1');
+      await schedule('key1', first, async () => 'v');
+      manager.supersede('key1');
+      expect(second.superseded).toBe(true);
+    });
+
+    it('drops the record when the compute fails', async () => {
+      const refresh = manager.begin('key1');
+      await schedule('key1', refresh, async () => {
+        throw new Error('boom');
+      });
+      manager.supersede('key1');
+      expect(refresh.superseded).toBe(false); // nothing left to mark
+    });
+
+    it('bounds records of refreshes that never settle: the oldest loses its L2 write', () => {
+      const limited = new BackgroundRefreshManager(10);
+      const oldest = limited.begin('hung');
+      for (let i = 1; i < 1034; i++) limited.begin(`key${i}`);
+      expect(oldest.superseded).toBe(false);
+      const newest = limited.begin('one more');
+      expect(oldest.superseded).toBe(true);
+      expect(newest.superseded).toBe(false);
     });
   });
 

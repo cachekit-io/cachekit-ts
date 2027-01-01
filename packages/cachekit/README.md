@@ -495,6 +495,15 @@ holds. On Workers, where workerd can cancel the op in flight, concurrent
 `set()` calls of a key with no pending write stay unordered: they can land in
 either order, and L1 can serve the older value for up to its TTL.
 
+An SWR refresh computes its value before it writes, so a `set()`, `delete()`
+or `invalidate('params')` of the key can come in between. In this process the
+newer one wins: a refresh that has not sent its write yet sends nothing to L2,
+and it leaves L1 alone. On Node an op issued once that write is out waits for
+it and lands after it. On Workers such an op, or one already in flight when
+the refresh started, can land on either side of that write. An op in another
+process is not seen: L2 keeps whichever write lands last, so a refresh can
+still overwrite it there.
+
 **The write stays on the caller's path:**
 
 - while `stampede.distributedLock` holds the lease: a write deferred past the
