@@ -176,6 +176,36 @@ describe('Cache metrics wiring', () => {
     }
   );
 
+  it('a refresh write that fails, with degradation off, is reported and retried by the next read', async () => {
+    const logs: string[] = [];
+    setLogger((message) => logs.push(message));
+    const backend = new InMemoryBackend();
+    const cache = makeCache(new Registry(), {
+      backend,
+      l1: { swrEnabled: true, swrThresholdRatio: 2 },
+      reliability: { degradation: false, retry: { maxAttempts: 1 } },
+    });
+    const background: Promise<unknown>[] = [];
+    let calls = 0;
+    assert(cache instanceof CacheImpl);
+    const fn = cache
+      .withExecutionContext({ waitUntil: (p) => void background.push(p) })
+      .wrap(async () => ++calls, { namespace: 'metrics:refresh-down', ttl: 60 });
+    expect(await fn()).toBe(1); // the cold miss
+
+    const set = vi.spyOn(backend, 'set').mockRejectedValueOnce(new Error('down'));
+    expect(await fn()).toBe(1); // starts the refresh whose write fails
+    await Promise.all(background);
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(logs.filter((line) => line.includes('refresh failed'))).toHaveLength(1);
+
+    // Taken for a superseded refresh, it would hold the key off for a minute.
+    expect(await fn()).toBe(1); // still the stale entry; starts another refresh
+    await Promise.all(background);
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(await fn()).toBe(3);
+  });
+
   it('records misses and get operations', async () => {
     const registry = new Registry();
     const cache = makeCache(registry);
