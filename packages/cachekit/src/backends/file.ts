@@ -21,7 +21,7 @@ const EXPIRY_OFFSET = 6;
 /** TTL ceiling shared with py (10 years) — prevents u64 overflow games. */
 const MAX_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;
 
-/** Orphaned temp files older than this are deleted on startup (matches py). */
+/** Orphaned temp files older than this are deleted by the first `set` (same age limit as py and rs). */
 const TEMP_FILE_MAX_AGE_MS = 60_000;
 
 const DEFAULT_MAX_VALUE_BYTES = 100 * 1024 * 1024; // py: max_value_mb = 100
@@ -60,8 +60,10 @@ const DEFAULT_MAX_VALUE_BYTES = 100 * 1024 * 1024; // py: max_value_mb = 100
 export class FileBackend implements Backend, TTLBackend {
   private readonly config: Required<FileBackendConfig>;
   private closed = false;
-  /** Memoized directory init: mkdir + orphaned-temp-file sweep, once. */
+  /** Memoized directory init (mkdir), once. */
   private ready: Promise<void> | null = null;
+  /** Memoized orphaned-temp-file sweep, once, on the first `set`. */
+  private swept: Promise<void> | null = null;
 
   constructor(config: FileBackendConfig = {}) {
     const defaultTtl = config.defaultTtl ?? 0;
@@ -106,7 +108,11 @@ export class FileBackend implements Backend, TTLBackend {
     } catch (error) {
       throw this.wrapError('get', error);
     } finally {
-      await handle.close().catch(() => undefined);
+      // The bytes are in hand and a close error is ignored, so don't wait for it.
+      // Windows still waits: there, a rename over an open file can fail, which
+      // would break a `set` of the same key right after this `get`.
+      const closing = handle.close().catch(() => undefined);
+      if (process.platform === 'win32') await closing;
     }
   }
 
@@ -133,6 +139,8 @@ export class FileBackend implements Backend, TTLBackend {
     }
 
     await this.ensureDir();
+    // Only writers leave orphans, so a process that only reads never lists the directory.
+    await (this.swept ??= this.cleanupTempFiles());
     const filePath = this.keyToPath(key);
     // Unique temp name in the same directory so rename() is atomic (same fs).
     const tempPath = `${filePath}.tmp.${process.pid}.${process.hrtime.bigint()}`;
@@ -331,7 +339,6 @@ export class FileBackend implements Backend, TTLBackend {
         this.ready = null; // let a later call retry instead of caching the failure
         throw this.wrapError('init', error);
       }
-      await this.cleanupTempFiles();
     })();
     return this.ready;
   }

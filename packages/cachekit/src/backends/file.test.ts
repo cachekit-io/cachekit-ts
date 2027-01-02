@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { promises as fs } from 'node:fs';
+import fs, { type FileHandle } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { file, FileBackend } from './file.js';
@@ -242,6 +242,98 @@ describe('FileBackend', () => {
     }
   });
 
+  describe('get does not wait for close()', () => {
+    /** Runs `onOpen` on every handle the backend opens, until restored. */
+    function interceptOpen(onOpen: (handle: FileHandle) => void) {
+      const realOpen = fs.open;
+      return vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const handle = await realOpen(...args);
+        onOpen(handle);
+        return handle;
+      });
+    }
+
+    it.each([
+      ['linux', true],
+      ['win32', false], // rename over an open file can fail there, so get still waits
+    ] as const)(
+      'on %s, a hit returns before close() settles: %s',
+      async (platform, returnsFirst) => {
+        await backend.set('k', new Uint8Array([1]), 60);
+        let releaseClose = () => {};
+        const gate = new Promise<void>((resolve) => (releaseClose = resolve));
+        const closes: Array<Promise<void>> = [];
+        const open = interceptOpen((handle) => {
+          const realClose = handle.close.bind(handle);
+          handle.close = () => {
+            const closing = gate.then(realClose);
+            closes.push(closing);
+            return closing;
+          };
+        });
+        const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+        try {
+          let returned = false;
+          const read = backend.get('k').then((value) => {
+            returned = true;
+            return value;
+          });
+          await vi.waitFor(() => expect(closes).toHaveLength(1));
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(returned).toBe(returnsFirst);
+          releaseClose();
+          expect(await read).toEqual(new Uint8Array([1]));
+        } finally {
+          releaseClose();
+          await Promise.all(closes);
+          platformSpy.mockRestore();
+          open.mockRestore();
+        }
+      }
+    );
+
+    it('closes every handle over many concurrent reads', async () => {
+      await backend.set('k', new Uint8Array(1024), 60);
+      const handles: FileHandle[] = [];
+      const open = interceptOpen((handle) => handles.push(handle));
+      try {
+        for (let round = 0; round < 20; round++) {
+          await Promise.all(Array.from({ length: 100 }, () => backend.get('k')));
+        }
+        expect(handles).toHaveLength(2000);
+        // A closed FileHandle reports fd -1.
+        await vi.waitFor(() => expect(handles.filter((h) => h.fd !== -1)).toEqual([]));
+      } finally {
+        open.mockRestore();
+      }
+    });
+
+    it('a failing close() raises no unhandled rejection', async () => {
+      await backend.set('k', new Uint8Array([1]), 60);
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      let closed = false;
+      const open = interceptOpen((handle) => {
+        const realClose = handle.close.bind(handle);
+        // Not a vi.fn(): it attaches handlers to the promise, which would hide the rejection.
+        handle.close = async () => {
+          await realClose();
+          closed = true;
+          throw new Error('EIO: close failed');
+        };
+      });
+      try {
+        expect(await backend.get('k')).toEqual(new Uint8Array([1]));
+        await vi.waitFor(() => expect(closed).toBe(true));
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+  });
+
   describe('refreshTTL', () => {
     it('refreshes a live key and reports the new TTL', async () => {
       await backend.set('k', new Uint8Array([7, 8]), 10);
@@ -323,7 +415,7 @@ describe('FileBackend', () => {
       }
     );
 
-    it('sweeps orphaned temp files older than 60s on first use', async () => {
+    it('sweeps orphaned temp files older than 60s on the first set, never on a read', async () => {
       const stale = path.join(dir, 'deadbeef.tmp.123.456');
       const fresh = path.join(dir, 'cafebabe.tmp.789.012');
       await fs.writeFile(stale, 'x');
@@ -332,7 +424,16 @@ describe('FileBackend', () => {
       await fs.utimes(stale, old, old);
 
       const b = file({ cacheDir: dir });
-      await b.get('anything'); // triggers lazy init + sweep
+      const readdir = vi.spyOn(fs, 'readdir');
+      try {
+        await b.get('anything');
+        expect(readdir).not.toHaveBeenCalled();
+      } finally {
+        readdir.mockRestore();
+      }
+      expect(await fs.readdir(dir)).toContain('deadbeef.tmp.123.456');
+
+      await b.set('anything', new Uint8Array([1]), 60);
       const entries = await fs.readdir(dir);
       expect(entries).not.toContain('deadbeef.tmp.123.456');
       expect(entries).toContain('cafebabe.tmp.789.012'); // too young to sweep
