@@ -41,7 +41,7 @@ import {
 import {
   generateParamsHash,
   extractNamespace,
-  blake2b16Hex,
+  loggedKeyHash,
 } from './serialization/key-generator.js';
 import { AutoKeys, type UnrefTimeout } from './serialization/auto-keys.js';
 import {
@@ -817,7 +817,7 @@ export class CacheImpl implements SecureCache {
     // non-reversible digest, not the key itself. Same key → same digest, so
     // repeated rejections still correlate, and holders of a suspect key can
     // recompute the digest to match it.
-    const keyHash = blake2b16Hex(key);
+    const keyHash = loggedKeyHash(key);
     // The same goes for the error text: never log it. A getter or Proxy trap on
     // the value runs caller code inside the encoder, and that code can throw
     // any error — the SDK's own classes included — with the value or the key
@@ -846,7 +846,7 @@ export class CacheImpl implements SecureCache {
     if (now - this.lastEnvelopeRejectWarnAt < WARN_INTERVAL_MS) return;
     this.lastEnvelopeRejectWarnAt = now;
     logError(
-      `[cachekit] envelope-shaped value failed verified unpack, read as plain data (keyHash=${blake2b16Hex(key)}, bytes=${size}). Unless the cached value is itself meant to look like an envelope, the entry is corrupt — delete it.`
+      `[cachekit] envelope-shaped value failed verified unpack, read as plain data (keyHash=${loggedKeyHash(key)}, bytes=${size}). Unless the cached value is itself meant to look like an envelope, the entry is corrupt — delete it.`
     );
   }
 
@@ -865,7 +865,7 @@ export class CacheImpl implements SecureCache {
     if (now - this.lastAuthRejectWarnAt < WARN_INTERVAL_MS) return;
     this.lastAuthRejectWarnAt = now;
     logError(
-      `[cachekit] backend rejected ${operation} as an authentication failure (keyHash=${blake2b16Hex(key)}). Check the API key; with degradation on, L2 is being skipped.`
+      `[cachekit] backend rejected ${operation} as an authentication failure (keyHash=${loggedKeyHash(key)}). Check the API key; with degradation on, L2 is being skipped.`
     );
   }
 
@@ -894,7 +894,7 @@ export class CacheImpl implements SecureCache {
             ? 'encryption failed (the native bindings did not load, the cache was closed, or the encryptor errored)'
             : 'the value could not be packed into its compressed envelope';
     logError(
-      `[cachekit] set failed to encrypt or compress, value NOT written to L2 (keyHash=${blake2b16Hex(key)}): ${reason}.`
+      `[cachekit] set failed to encrypt or compress, value NOT written to L2 (keyHash=${loggedKeyHash(key)}): ${reason}.`
     );
   }
 
@@ -927,7 +927,7 @@ export class CacheImpl implements SecureCache {
         : describeBackendFailure(lastError);
     const held = heldInL1 ? "value held in this process's L1 only" : 'value not cached';
     logError(
-      `[cachekit] write-behind L2 write failed, ${held} (keyHash=${blake2b16Hex(key)}): ${cause}.`
+      `[cachekit] write-behind L2 write failed, ${held} (keyHash=${loggedKeyHash(key)}): ${cause}.`
     );
   }
 
@@ -1825,7 +1825,7 @@ export class CacheImpl implements SecureCache {
     if (now - this.lastRevalidateDroppedWarnAt < WARN_INTERVAL_MS) return;
     this.lastRevalidateDroppedWarnAt = now;
     logError(
-      `[cachekit] stale revalidation dropped, the stale value stays: the write queue is full or the key has a write queued (keyHash=${blake2b16Hex(key)}).`
+      `[cachekit] stale revalidation dropped, the stale value stays: the write queue is full or the key has a write queued (keyHash=${loggedKeyHash(key)}).`
     );
   }
 
@@ -2710,7 +2710,7 @@ export class CacheImpl implements SecureCache {
     if (now - this.lastRevalidateFailedWarnAt < WARN_INTERVAL_MS) return;
     this.lastRevalidateFailedWarnAt = now;
     logError(
-      `[cachekit] stale revalidation failed, the stale value stays until the store evicts it (keyHash=${blake2b16Hex(key)}): ${error instanceof Error ? error.constructor.name : 'Unknown error'}.`
+      `[cachekit] stale revalidation failed, the stale value stays until the store evicts it (keyHash=${loggedKeyHash(key)}): ${error instanceof Error ? error.constructor.name : 'Unknown error'}.`
     );
   }
 
@@ -2854,7 +2854,7 @@ export class CacheImpl implements SecureCache {
         // it — by the same digest warnSetRejected logs, never the
         // caller-supplied key itself.
         logError(
-          `[cachekit] invalidate("params") L2 delete failed (keyHash=${blake2b16Hex(options.key)}):`,
+          `[cachekit] invalidate("params") L2 delete failed (keyHash=${loggedKeyHash(options.key)}):`,
           describeBackendFailure(err)
         );
       }

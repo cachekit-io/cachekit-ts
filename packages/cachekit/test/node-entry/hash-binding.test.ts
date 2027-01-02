@@ -182,7 +182,7 @@ describe.each(['esm', 'cjs'] as const)('built %s entry', (format) => {
     expect(await hashes({ core: 'older', noNoble: true })).toMatchObject({
       key: neither,
       fileName: neither,
-      logs: [expect.stringContaining('nothing can hash yet')],
+      logs: [expect.stringContaining('lacks a working hash')],
     });
     // The binding stays set, so a later call can still succeed.
     const both = { threw: expect.stringContaining('failed, and so did hashing in JS') as string };

@@ -111,6 +111,19 @@ export function blake2b16Hex(key: string): string {
 }
 
 /**
+ * The `keyHash=` of a log line: {@link blake2b16Hex}, or `unavailable` when
+ * nothing can hash. A report is often made inside a catch or a background
+ * task, where a throw would replace the failure it reports or end the process.
+ */
+export function loggedKeyHash(key: string): string {
+  try {
+    return blake2b16Hex(key);
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/**
  * Extract namespace from a full cache key.
  *
  * @param key - Full cache key (format: "namespace:hash")

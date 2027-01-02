@@ -66,6 +66,9 @@ if (hashesInJs()) {
     loadNoble();
   } catch (error) {
     // Not fatal: the next hash in JS tries again, and throws if it must.
-    logError('[cachekit] nothing can hash yet; the next hash tries again', error);
+    logError(
+      '[cachekit] the native binding lacks a working hash and @noble/hashes did not load; the next hash in JS tries again',
+      error
+    );
   }
 }
