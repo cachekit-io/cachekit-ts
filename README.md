@@ -11,7 +11,7 @@ TypeScript SDK for CacheKit — backend-agnostic caching with L1 in-memory, SWR,
 
 ## Requirements
 
-- Node.js 22+ (Node entrypoint) or Cloudflare Workers (workerd). The CommonJS build (`require()`) needs Node.js 22.12+, because it loads the ESM-only `@noble/hashes` through `require(esm)`
+- Node.js 22+ (Node entrypoint) or Cloudflare Workers (workerd)
 - Redis 6+ (Node Redis backends)
 
 ## Installation

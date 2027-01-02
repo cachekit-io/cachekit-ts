@@ -14,7 +14,7 @@ Backend-agnostic caching for TypeScript/Node.js — works with Redis, Memcached,
 
 ## Requirements
 
-- Node.js 22+ (Node entrypoint) or Cloudflare Workers (workerd). The CommonJS build (`require()`) needs Node.js 22.12+, because it loads the ESM-only `@noble/hashes` through `require(esm)`
+- Node.js 22+ (Node entrypoint) or Cloudflare Workers (workerd)
 - Redis 6+ (Node Redis backends)
 
 ## Installation
@@ -321,7 +321,7 @@ Four backends implement the same `Backend` interface (raw bytes in/out) and plug
 | Memcached      | `memcached` from `@cachekit-io/cachekit/backends/memcached` | Node          | memjs (binary protocol, multi-server); requires the optional `memjs` peer dependency                                                                                                                                                           |
 | File           | `file` from `@cachekit-io/cachekit/backends/file`           | Node          | local disk, on-disk format shared with cachekit-py                                                                                                                                                                                             |
 
-The Memcached and File backends are **Node-runtime only** and live behind subpath exports, so the root entry never loads `memjs` or the File backend. The root entry is itself **Node-only**: it loads `node:crypto` and the NAPI core, whose loader requires `node:fs`. ioredis loads when the app creates a Redis backend, not when it imports the package, so an app that never uses Redis never loads it; commands issued before the load finishes wait for it. Bundlers follow that load, so a bundle that uses Redis carries ioredis. ioredis is CommonJS and requires Node builtins, so an esbuild ESM bundle for Node needs `require` defined (the usual `createRequire` banner). Edge code uses the `workerd` export condition or the `@cachekit-io/cachekit/workers` subpath. Bun resolves the root to the Node entry and runs it, NAPI core included (checked on Bun 1.3.8); the `/workers` subpath does not load on Bun. No entry targets Deno, Deno Deploy or Vercel/Next edge.
+The Memcached and File backends are **Node-runtime only** and live behind subpath exports, so the root entry never loads `memjs` or the File backend. The root entry is itself **Node-only**: it loads `node:crypto` and the NAPI core, whose loader requires `node:fs`. ioredis loads when the app creates a Redis backend, not when it imports the package, so an app that never uses Redis never loads it; commands issued before the load finishes wait for it. Bundlers follow that load, so a bundle that uses Redis carries ioredis. ioredis is CommonJS and requires Node builtins, so an esbuild ESM bundle for Node needs `require` defined (the usual `createRequire` banner). The native core hashes cache keys and File backend names. Only if it cannot (it fails its self-test, throws, or is an older core without the hash) does the process load `@noble/hashes` and hash in JS, with the same result. That load needs Node.js 22.12+ and `@noble/hashes` in `node_modules`: bundlers and file tracers do not follow it. If neither can hash, a call that needs a cache key or a File backend name throws, and log lines say `keyHash=unavailable`. Edge code uses the `workerd` export condition or the `@cachekit-io/cachekit/workers` subpath. Bun resolves the root to the Node entry and runs it, NAPI core included (checked on Bun 1.3.8); the `/workers` subpath does not load on Bun. No entry targets Deno, Deno Deploy or Vercel/Next edge.
 
 **CacheKit Cloud TTL and the plan maximum (Unreleased).** The TTL range is 1 to 7,776,000
 seconds (90 days); the SDK rejects anything outside it before any request.
@@ -1068,7 +1068,7 @@ bundle contains no `node:*` builtins, no native addons, no ioredis, and no
 prom-client. Key derivation (HKDF-SHA256), the key fingerprint and the
 ByteStorage wire envelope (LZ4 + xxHash3-64) run on a wasm32 build of the
 same audited Rust core the Node SDK uses (`@cachekit-io/cachekit-core-wasm`,
-~66 KB gzipped). AES-256-GCM runs through the runtime's WebCrypto, which is
+~70 KB gzipped). AES-256-GCM runs through the runtime's WebCrypto, which is
 native code, with the core's counter-nonce scheme. Ciphertexts and envelopes
 are byte-compatible across Node, Workers, Python, and Rust.
 
@@ -1205,7 +1205,7 @@ reported through the library logger by key digest.
   `dispose()`/`close()` drops it for the garbage collector. As on Node, the
   master key itself stays in JS memory as its configured hex string.
 - **Startup**: wasm instantiation is a small one-time cost per isolate
-  (~186 KB module, no I/O). A cache with compression off and no encryption
+  (~193 KB module, no I/O). A cache with compression off and no encryption
   never needs the module, so its keys are hashed in JS; once any cache has
   instantiated it, keys are hashed in wasm, with the same result.
 

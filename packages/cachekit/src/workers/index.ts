@@ -8,7 +8,7 @@
  * so consumers typecheck without @types/node and without
  * skipLibCheck. Crypto, the ByteStorage wire envelope and, once the module is
  * instantiated, the cache-key hash run on the wasm32 build of cachekit-core
- * (@cachekit-io/cachekit-core-wasm, ~66 KB gzipped).
+ * (@cachekit-io/cachekit-core-wasm, ~70 KB gzipped).
  *
  * Deltas vs the Node entrypoint:
  * - Backends: CachekitIO (`createCache.io` / `backend: { apiKey }`), the

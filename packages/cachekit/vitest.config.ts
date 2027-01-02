@@ -4,6 +4,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    setupFiles: ['test/js-blake2b.setup.ts'],
     include: ['src/**/*.test.ts', 'test/**/*.test.ts'],
     // test/workers runs inside workerd via vitest.workers.config.ts, not here
     exclude: ['test/integration/**', 'test/workers/**', 'node_modules', 'dist'],

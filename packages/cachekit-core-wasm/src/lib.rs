@@ -13,7 +13,7 @@
 
 #![deny(clippy::all)]
 
-use blake2::digest::consts::U32;
+use blake2::digest::consts::{U16, U32};
 use blake2::{Blake2b, Digest};
 use wasm_bindgen::prelude::*;
 
@@ -63,6 +63,18 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// `digest` as lowercase hex. Built here because a string costs less to return
+/// than a Uint8Array would to return and hex-encode in JS.
+fn to_hex(digest: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(2 * digest.len());
+    for byte in digest {
+        hex.push(DIGITS[usize::from(byte >> 4)] as char);
+        hex.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    hex
+}
+
 /// Unkeyed BLAKE2b-256 of `data`, as 64 lowercase hex characters: the cache-key
 /// hash, which the SDK otherwise computes in JS with identical output. Mirrors
 /// the NAPI crate's `blake2b256Hex`.
@@ -76,15 +88,17 @@ pub fn version() -> String {
 /// freed unwiped.)
 #[wasm_bindgen(js_name = blake2b256Hex)]
 pub fn blake2b256_hex(data: Vec<u8>) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let data = Zeroizing::new(data);
-    let digest = Blake2b::<U32>::digest(&*data);
-    let mut hex = String::with_capacity(2 * digest.len());
-    for byte in digest {
-        hex.push(DIGITS[usize::from(byte >> 4)] as char);
-        hex.push(DIGITS[usize::from(byte & 15)] as char);
-    }
-    hex
+    to_hex(&Blake2b::<U32>::digest(&*Zeroizing::new(data)))
+}
+
+/// Unkeyed BLAKE2b-128 of `data`, as 32 lowercase hex characters: the key's
+/// digest in log lines. BLAKE2b hashes its output length in, so this is not a
+/// prefix of `blake2b256Hex`. Mirrors the NAPI crate's `blake2b128Hex`.
+///
+/// `data` is copied in and wiped as in `blake2b256Hex`.
+#[wasm_bindgen(js_name = blake2b128Hex)]
+pub fn blake2b128_hex(data: Vec<u8>) -> String {
+    to_hex(&Blake2b::<U16>::digest(&*Zeroizing::new(data)))
 }
 
 /// ByteStorage provides LZ4 compression with xxHash3-64 integrity verification.
@@ -292,8 +306,8 @@ pub fn derive_tenant_keys(
         Some(Keyring::new(&master_key, &refs).map_err(|e| JsError::new(&e.to_string()))?)
     };
 
-    let inner =
-        core_derive_tenant_keys(&master_key, tenant_id).map_err(|e| JsError::new(&e.to_string()))?;
+    let inner = core_derive_tenant_keys(&master_key, tenant_id)
+        .map_err(|e| JsError::new(&e.to_string()))?;
     let encryptor = ZeroKnowledgeEncryptor::new().map_err(|e| JsError::new(&e.to_string()))?;
 
     let keyring_entries = 1 + previous.len() as u32;
@@ -349,5 +363,42 @@ pub fn decrypt_with_tenant_keys(
             .encryptor
             .decrypt_aes_gcm(ciphertext, &tenant_keys.inner.encryption_key, aad)
             .map_err(|e| JsError::new(&e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The protocol's File-backend vectors, as the SDK vendors them.
+    const FILE_BACKEND: &str =
+        include_str!("../../cachekit/test/protocol/fixtures/file-backend.json");
+
+    /// Every value of a string field, in order. The fixture has one field per
+    /// line and no escapes in these two, so this needs no JSON parser.
+    fn field(name: &str) -> Vec<&'static str> {
+        let prefix = format!("\"{name}\": \"");
+        FILE_BACKEND
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .map(|rest| rest.trim_end_matches(',').trim_end_matches('"'))
+            .inspect(|value| assert!(!value.contains('\\'), "escaped: {value}"))
+            .collect()
+    }
+
+    #[test]
+    fn blake2b128_gives_the_file_backend_names() {
+        let (keys, names) = (field("key_utf8"), field("filename"));
+        assert_eq!(keys.len(), 12);
+        assert_eq!(names.len(), 12);
+        for (key, name) in keys.iter().zip(names) {
+            assert_eq!(blake2b128_hex(key.as_bytes().to_vec()), name, "{key}");
+        }
+    }
+
+    #[test]
+    fn blake2b128_is_not_a_prefix_of_blake2b256() {
+        let data = b"test-key".to_vec();
+        assert!(!blake2b256_hex(data.clone()).starts_with(&blake2b128_hex(data)));
     }
 }

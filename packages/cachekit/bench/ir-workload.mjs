@@ -379,7 +379,13 @@ export const WORKLOADS = {
   // the window (the collection now marks them first): over 2,000 ops the
   // share of that marking in the window differed between runs by up to 1.9%;
   // over 20,000 it repeated within 0.01%.
-  'l1-set-at-capacity-100k': l1AtCapacity(100_000, 20_000, true),
+  // 30,000 ops, not 20,000: six builds with the same L1 code read up to 2.8%
+  // apart over 20,000 (4.8% for one pair in CI), past the fail limit. Over
+  // 30,000 five of them read within 0.15%, and the sixth, which keeps 100,000
+  // more objects alive from load, 1.3% higher. The longer window holds more
+  // collection, so an op costs more in it (6,890 Ir against 4,300) and 2% is a
+  // larger change, 138 Ir.
+  'l1-set-at-capacity-100k': l1AtCapacity(100_000, 30_000, true),
   'plaintext-set-1kb': plaintextSet(32, 5_000),
   'plaintext-set-10kb': plaintextSet(320, 1_000),
   // 1,300 warm-up ops, not 2,000: V8 has finished compiling the set() path
@@ -512,10 +518,13 @@ export const WORKLOADS = {
   },
   // get() served from a plaintext L1, which holds the decoded value: the
   // lookup and the promises around it (l1-get-hit times L1Cache.get alone).
-  // 4,000 warm-up ops: V8 compiles getEntry with TurboFan at ~2,200.
+  // 12,000 warm-up ops: V8 compiles getEntry with TurboFan at ~2,200, but at
+  // 4,000 the window held 5 or 6 young-generation collections, depending on
+  // what the build allocated at load. Six builds with the same get() read
+  // 2,113-2,213 Ir/op there, and 2,139-2,140 at 12,000.
   'get-l1-hit': {
     n: 20_000,
-    warmup: 4_000,
+    warmup: 12_000,
     setup: async () => {
       const { createCache } = await load('index.js');
       const cache = createCache({ backend: new MemoryBackend(), metrics: false });
@@ -528,7 +537,7 @@ export const WORKLOADS = {
   // get() served from an encrypted L1, which holds ciphertext: the lookup,
   // then decrypt, unpack and decode of 100 B of msgpack, with no key
   // generation, unlike secure-wrap-l1-hit-100b. Setup checks the get is served
-  // by L1. 4,000 warm-up ops, as for get-l1-hit and secure-wrap-l1-hit-100b.
+  // by L1. 4,000 warm-up ops, as for secure-wrap-l1-hit-100b.
   'secure-get-l1-hit': {
     n: 20_000,
     warmup: 4_000,

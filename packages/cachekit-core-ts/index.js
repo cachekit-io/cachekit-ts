@@ -589,6 +589,7 @@ if (!nativeBinding) {
 module.exports = nativeBinding
 module.exports.ByteStorage = nativeBinding.ByteStorage
 module.exports.TenantKeys = nativeBinding.TenantKeys
+module.exports.blake2b128Hex = nativeBinding.blake2b128Hex
 module.exports.blake2b256Hex = nativeBinding.blake2b256Hex
 module.exports.decryptWithTenantKeys = nativeBinding.decryptWithTenantKeys
 module.exports.deriveKey = nativeBinding.deriveKey

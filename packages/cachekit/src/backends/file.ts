@@ -2,6 +2,7 @@ import { constants as fsConstants } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import '../serialization/node-blake2b.js';
 import { blake2b16Hex } from '../serialization/key-generator.js';
 import { Backend, FileBackendConfig, TTLBackend } from './types.js';
 import { BackendError } from '../errors.js';

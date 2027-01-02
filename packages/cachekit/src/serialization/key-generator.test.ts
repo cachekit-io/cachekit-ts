@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { Encoder } from '@msgpack/msgpack';
+import { blake2b } from '@noble/hashes/blake2.js';
 import { ValueTooLargeError } from '../errors.js';
 import { generateKey, generateParamsHash, extractNamespace } from './key-generator.js';
 import {
@@ -191,6 +192,8 @@ describe('generateKey', () => {
     if (toHex) proto.toHex = toHex;
     try {
       vi.resetModules();
+      // In JS, the one path that writes the hex itself.
+      (await import('./blake2b.js')).setJsBlake2b(() => blake2b);
       const fresh = await import('./key-generator.js');
       for (const { args, key } of [...MEMOISABLE_KEYS, ...FULL_PATH_KEYS]) {
         expect(fresh.generateKey(PINNED_NAMESPACE, [...args])).toBe(key);

@@ -3,8 +3,8 @@ import { generateKey, generateParamsHash } from '../../src/serialization/key-gen
 import { FULL_PATH_KEYS, MEMOISABLE_KEYS, PINNED_NAMESPACE } from '../fixtures/auto-mode-keys.js';
 import { KEY_HASH_LANES, useKeyHashLane } from '../fixtures/key-hash-lanes.js';
 
-describe.each(KEY_HASH_LANES)('pinned cache keys, hashed through the %s', (_, hash) => {
-  useKeyHashLane(hash);
+describe.each(KEY_HASH_LANES)('pinned cache keys, hashed through the %s', (_, native) => {
+  useKeyHashLane(native);
 
   it.each([...MEMOISABLE_KEYS, ...FULL_PATH_KEYS])('$name', ({ args, key }) => {
     expect(generateKey(PINNED_NAMESPACE, [...args])).toBe(key);
