@@ -1,7 +1,5 @@
 import { Encoder } from '@msgpack/msgpack';
-import { blake2b } from '@noble/hashes/blake2.js';
-import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
-import { blake2b256Hex } from './blake2b.js';
+import { blake2b128Hex, blake2b256Hex } from './blake2b.js';
 import { normalize } from './serializer.js';
 import { ValueTooLargeError } from '../errors.js';
 import {
@@ -25,6 +23,8 @@ const newKeyEncoder = (): Encoder => new Encoder({ initialBufferSize: KEY_ENCODE
  * than kept at that size.
  */
 let keyEncoder = newKeyEncoder();
+
+const utf8 = new TextEncoder();
 
 /**
  * Generate a cache key from namespace and arguments.
@@ -105,7 +105,9 @@ export function generateParamsHash(args: unknown[]): string {
  * file (or to a suspect key by recomputing) without ever logging the key.
  */
 export function blake2b16Hex(key: string): string {
-  return bytesToHex(blake2b(utf8ToBytes(key), { dkLen: 16 }));
+  // TextEncoder would coerce anything else, naming a file after '[object Object]'.
+  if (typeof key !== 'string') throw new TypeError('[cachekit] a cache key must be a string');
+  return blake2b128Hex(utf8.encode(key));
 }
 
 /**

@@ -347,8 +347,8 @@ describe('interop/v1 vector fixture', () => {
   });
 });
 
-describe.each(KEY_HASH_LANES)('interop/v1 key vectors, hashed through the %s', (_, hash) => {
-  useKeyHashLane(hash);
+describe.each(KEY_HASH_LANES)('interop/v1 key vectors, hashed through the %s', (_, native) => {
+  useKeyHashLane(native);
 
   it.each(vectors.key_vectors)(
     '$name',

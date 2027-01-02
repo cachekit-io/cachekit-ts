@@ -2,12 +2,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { blake2b } from '@noble/hashes/blake2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import * as napi from '@cachekit-io/cachekit-core-ts';
-import { blake2b256, blake2b256Hex, setKeyHashBinding, usingKeyHashBinding } from './blake2b.js';
-import { generateKey } from './key-generator.js';
+import {
+  blake2b128Hex,
+  blake2b256,
+  blake2b256Hex,
+  bytesToHex as ownBytesToHex,
+  hashesInJs,
+  setJsBlake2b,
+  setKeyHashBinding,
+  usingKeyHashBinding,
+} from './blake2b.js';
+import { blake2b16Hex, generateKey } from './key-generator.js';
 import { setLogger } from '../logger.js';
 import { FULL_PATH_KEYS, PINNED_NAMESPACE } from '../../test/fixtures/auto-mode-keys.js';
 
 const reference = (data: Uint8Array) => bytesToHex(blake2b(data, { dkLen: 32 }));
+const reference128 = (data: Uint8Array) => bytesToHex(blake2b(data, { dkLen: 16 }));
 const filled = (length: number) => Uint8Array.from({ length }, (_, i) => (i * 31 + 7) & 255);
 
 /** Inputs around BLAKE2b's 128-byte block, plus empty and large. */
@@ -15,7 +25,23 @@ const INPUTS = [0, 1, 4, 45, 127, 128, 129, 256, 257, 1024, 64 * 1024 + 1].map(f
 
 afterEach(() => {
   setKeyHashBinding(undefined);
+  setJsBlake2b(() => blake2b);
   setLogger(null);
+});
+
+describe('bytesToHex', () => {
+  it.each([0, 1, 16, 32, 33, 1000])('spells %i bytes as @noble/hashes does', (length) => {
+    expect(ownBytesToHex(filled(length))).toBe(bytesToHex(filled(length)));
+  });
+});
+
+describe('the NAPI blake2b128Hex', () => {
+  it.each(INPUTS.map((input) => [input.length, input] as const))(
+    'matches @noble/hashes for %i bytes',
+    (_, input) => {
+      expect(napi.blake2b128Hex(input)).toBe(reference128(input));
+    }
+  );
 });
 
 describe('the NAPI blake2b256Hex', () => {
@@ -53,6 +79,52 @@ describe('setKeyHashBinding', () => {
       expect(bytesToHex(blake2b256(input))).toBe(reference(input));
     }
     expect(hash).toHaveBeenCalledTimes(2 * INPUTS.length);
+  });
+
+  it('routes BLAKE2b-128 through its own binding', () => {
+    const hash = vi.fn(napi.blake2b128Hex);
+    setKeyHashBinding(napi.blake2b256Hex, hash);
+    expect(hashesInJs()).toBe(false);
+    hash.mockClear();
+    for (const input of INPUTS) expect(blake2b128Hex(input)).toBe(reference128(input));
+    expect(hash).toHaveBeenCalledTimes(INPUTS.length);
+  });
+
+  it('fails one digest without the other', () => {
+    const log = vi.fn();
+    setLogger(log);
+    // A truncated BLAKE2b-256, the mistake a BLAKE2b-128 binding could make.
+    setKeyHashBinding(napi.blake2b256Hex, (data) => napi.blake2b256Hex(data).slice(0, 32));
+    expect(usingKeyHashBinding()).toBe(true);
+    expect(hashesInJs()).toBe(true);
+    expect(blake2b128Hex(filled(45))).toBe(reference128(filled(45)));
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringMatching(/BLAKE2b-128 gave the wrong self-test digest/),
+      undefined
+    );
+  });
+
+  it('keeps a binding that throws in use when JS cannot hash either, and throws both errors', () => {
+    const log = vi.fn();
+    setLogger(log);
+    const inUse = new Error('out of memory');
+    const noJs = new Error('no JS');
+    let broken = false;
+    setKeyHashBinding((data) => {
+      if (broken) throw inUse;
+      return napi.blake2b256Hex(data);
+    });
+    setJsBlake2b(() => {
+      throw noJs;
+    });
+    broken = true;
+    expect(() => blake2b256Hex(filled(45))).toThrow(
+      expect.objectContaining({ errors: [inUse, noJs] })
+    );
+    broken = false;
+    expect(blake2b256Hex(filled(45))).toBe(reference(filled(45)));
+    expect(log).not.toHaveBeenCalled();
   });
 
   it('goes back to JS when set to undefined, as from an older binding without the export', () => {
@@ -119,5 +191,12 @@ describe('setKeyHashBinding', () => {
     });
     broken = true;
     expect(generateKey(PINNED_NAMESPACE, [...args])).toBe(key);
+  });
+});
+
+describe('blake2b16Hex', () => {
+  it('rejects a key that is not a string, rather than hashing its coercion', () => {
+    expect(() => blake2b16Hex(undefined as unknown as string)).toThrow(TypeError);
+    expect(() => blake2b16Hex(7 as unknown as string)).toThrow(TypeError);
   });
 });

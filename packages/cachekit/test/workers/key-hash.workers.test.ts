@@ -2,20 +2,25 @@
  * Cache-key hashing — Workers lane
  *
  * Keys hash in JS until the wasm module is instantiated, then through the wasm
- * binding's blake2b256Hex; every pinned key must come out byte for byte the
- * same either way. Inside real workerd, on the wasm32 build. The tests run in
+ * binding's blake2b256Hex and blake2b128Hex; every pinned key and key digest
+ * must come out byte for byte the same either way. Inside real workerd, on the wasm32 build. The tests run in
  * order: the first must see the module not yet instantiated.
  */
 
 import { describe, it, expect } from 'vitest';
-import { blake2b256Hex as wasmBlake2b256Hex, initSync } from '@cachekit-io/cachekit-core-wasm';
+import {
+  blake2b128Hex as wasmBlake2b128Hex,
+  blake2b256Hex as wasmBlake2b256Hex,
+  initSync,
+} from '@cachekit-io/cachekit-core-wasm';
 import { createCache } from '../../src/workers/index.js';
-import { generateKey } from '../../src/serialization/key-generator.js';
+import { blake2b16Hex, generateKey } from '../../src/serialization/key-generator.js';
 import { generateInteropKey } from '../../src/serialization/interop.js';
-import { usingKeyHashBinding } from '../../src/serialization/blake2b.js';
+import { hashesInJs, usingKeyHashBinding } from '../../src/serialization/blake2b.js';
 import { FULL_PATH_KEYS, MEMOISABLE_KEYS, PINNED_NAMESPACE } from '../fixtures/auto-mode-keys.js';
 import { InMemoryBackend } from '../fixtures/metrics.js';
 import { hexToBytes } from '../fixtures/wire-vectors.js';
+import fileBackend from '../protocol/fixtures/file-backend.json' with { type: 'json' };
 import interop from '../protocol/fixtures/interop-mode.json' with { type: 'json' };
 
 const PINNED = [...MEMOISABLE_KEYS, ...FULL_PATH_KEYS];
@@ -51,12 +56,15 @@ describe('cache-key hashing on Workers', () => {
     createCache({ backend: new InMemoryBackend(), compression: false });
     expect(usingKeyHashBinding()).toBe(false);
     for (const { args, key } of PINNED) expect(generateKey(PINNED_NAMESPACE, [...args])).toBe(key);
+    for (const v of fileBackend.vectors) expect(blake2b16Hex(v.key_utf8)).toBe(v.filename);
   });
 
   it('hashes through wasm once a cache instantiates the module', () => {
     createCache({ backend: new InMemoryBackend() });
     expect(usingKeyHashBinding()).toBe(true);
+    expect(hashesInJs()).toBe(false);
     for (const { args, key } of PINNED) expect(generateKey(PINNED_NAMESPACE, [...args])).toBe(key);
+    for (const v of fileBackend.vectors) expect(blake2b16Hex(v.key_utf8)).toBe(v.filename);
     expect(generateInteropKey('ns1', 'op', ['x'.repeat(64 * 1024 + 1)])).toBe(LONG_INTEROP_KEY);
   });
 
@@ -66,6 +74,12 @@ describe('cache-key hashing on Workers', () => {
       expect(wasmBlake2b256Hex(hexToBytes(vector.canonical_args_hex))).toBe(vector.args_hash);
     }
   );
+
+  it('wasm blake2b128Hex gives the File-backend vectors their names', () => {
+    for (const v of fileBackend.vectors) {
+      expect(wasmBlake2b128Hex(new TextEncoder().encode(v.key_utf8))).toBe(v.filename);
+    }
+  });
 
   it('hashes only the bytes a view covers', () => {
     const backing = new Uint8Array(64).fill(0xc1);
@@ -83,12 +97,15 @@ describe('cache-key hashing on Workers', () => {
     input.set(marker, 64);
     wasmBlake2b256Hex(input);
     expect(contains(new Uint8Array(wasmBuffer()), marker)).toBe(false);
+    wasmBlake2b128Hex(input);
+    expect(contains(new Uint8Array(wasmBuffer()), marker)).toBe(false);
   });
 
   it('never copies a binary key argument past the key size limit into wasm memory', () => {
     const before = wasmBuffer().byteLength;
     const big = new ArrayBuffer(before + (1 << 20));
     generateKey(PINNED_NAMESPACE, [big]);
+    blake2b16Hex('k'.repeat(big.byteLength));
     expect(wasmBuffer().byteLength).toBe(before);
     // The control: the same bytes through the binding directly do grow it.
     wasmBlake2b256Hex(new Uint8Array(big));

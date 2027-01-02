@@ -109,13 +109,20 @@ export declare class TenantKeys {
 }
 
 /**
+ * Unkeyed BLAKE2b-128 of `data`, as 32 lowercase hex characters: the File
+ * backend's file name for a key, and the key's digest in log lines. BLAKE2b
+ * hashes its output length in, so this is not a prefix of `blake2b256Hex`.
+ *
+ * `data` is read as `blake2b256Hex` reads it.
+ */
+export declare function blake2b128Hex(data: Uint8Array): string
+
+/**
  * Unkeyed BLAKE2b-256 of `data`, as 64 lowercase hex characters: the cache-key
  * hash, which the SDK otherwise computes in JS with identical output.
  *
  * `data` is read in place from the JS Uint8Array; only the hasher's last block
- * (up to 128 bytes) is buffered, unwiped, on the native stack. The hex is built
- * here because a string costs less to return than a Uint8Array would to return
- * and hex-encode in JS.
+ * (up to 128 bytes) is buffered, unwiped, on the native stack.
  */
 export declare function blake2b256Hex(data: Uint8Array): string
 

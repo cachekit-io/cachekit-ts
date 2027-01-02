@@ -99,6 +99,13 @@ export declare function decryptWithTenantKeys(
  */
 export declare function blake2b256Hex(data: Uint8Array): string;
 
+/**
+ * Unkeyed BLAKE2b-128 of `data`, as 32 lowercase hex characters (the key's
+ * digest in log lines). Not a prefix of `blake2b256Hex`. The bytes are copied
+ * in and wiped as `blake2b256Hex`'s are.
+ */
+export declare function blake2b128Hex(data: Uint8Array): string;
+
 /** cachekit-core-wasm crate version. */
 export declare function version(): string;
 

@@ -23,6 +23,7 @@ import {
 } from '@cachekit-io/cachekit-core-wasm';
 import * as core from '@cachekit-io/cachekit-core-wasm';
 import * as cloudflareWorkers from 'cloudflare:workers';
+import { blake2b } from '@noble/hashes/blake2.js';
 import type { CacheOptions, SecureCache } from '../types/cache.js';
 import type { CachekitIOBackendConfig } from '../backends/types.js';
 import { cachekitio } from '../backends/cachekitio-factory.js';
@@ -33,10 +34,14 @@ import { ConfigurationError } from '../errors.js';
 import { KEY_GEN_MAX_SIZE } from '../constants.js';
 import { setTelemetryBindingsReader } from '../backends/telemetry.js';
 import {
-  nobleBlake2b256Hex,
+  jsBlake2bHex,
+  setJsBlake2b,
   setKeyHashBinding,
-  type Blake2b256Hex,
+  type Blake2bHex,
 } from '../serialization/blake2b.js';
+
+// Keys hash in JS until something here instantiates the wasm module.
+setJsBlake2b(() => blake2b);
 
 // CACHEKIT_TELEMETRY is read from the Worker's bindings as well as from
 // process.env (API-94), through the env that cloudflare:workers exports.
@@ -64,21 +69,27 @@ let keyHashBindingTried = false;
  * Until something here first needs the module (a compression-on cache, or
  * encryption), keys are hashed in JS, with the same result.
  *
- * The hash is read off the namespace, never imported by name: a core-wasm
- * published before it lacks the export, and keys then stay in JS. It copies
- * its input into wasm memory, which never shrinks, so input past the key size
- * limit (a large interop argument list, or a large binary argument's bytes) is
- * hashed in JS instead.
+ * The hashes are read off the namespace, never imported by name: a core-wasm
+ * published before one of them lacks the export, and that digest then stays in
+ * JS. They copy their input into wasm memory, which never shrinks, so input
+ * past the key size limit (a large interop argument list, a large binary
+ * argument's bytes, or a very long key) is hashed in JS instead.
  */
 function initWasm(): void {
   ensureInitialized();
   if (keyHashBindingTried) return;
   keyHashBindingTried = true;
-  const wasmHash = (core as { blake2b256Hex?: Blake2b256Hex }).blake2b256Hex;
-  if (typeof wasmHash !== 'function') return;
-  setKeyHashBinding((data) =>
-    data.length <= KEY_GEN_MAX_SIZE ? wasmHash(data) : nobleBlake2b256Hex(data)
-  );
+  const { blake2b256Hex, blake2b128Hex } = core as {
+    blake2b256Hex?: Blake2bHex;
+    blake2b128Hex?: Blake2bHex;
+  };
+  setKeyHashBinding(upToKeySize(blake2b256Hex, 32), upToKeySize(blake2b128Hex, 16));
+}
+
+/** `wasmHash` for input up to the key size limit, and JS past it. */
+function upToKeySize(wasmHash: Blake2bHex | undefined, dkLen: number): Blake2bHex | undefined {
+  if (typeof wasmHash !== 'function') return undefined;
+  return (data) => (data.length <= KEY_GEN_MAX_SIZE ? wasmHash(data) : jsBlake2bHex(data, dkLen));
 }
 
 function workersEncryptionBindings(): EncryptionBindings {

@@ -3,15 +3,15 @@
 wasm32 build of [cachekit-core](https://github.com/cachekit-io/cachekit-core)
 for Cloudflare Workers — LZ4 compression + xxHash3-64 integrity (the
 ByteStorage wire envelope), AES-256-GCM + HKDF-SHA256 zero-knowledge
-encryption with counter nonces, and the BLAKE2b-256 cache-key hash,
+encryption with counter nonces, and the BLAKE2b cache-key hashes,
 byte-compatible with every other CacheKit SDK.
 
 This is the Workers sibling of
 [`@cachekit-io/cachekit-core-ts`](../cachekit-core-ts) (the NAPI binding for
 Node): same pinned Rust crate, same API surface (`deriveTenantKeys`,
 `encryptWithTenantKeys`, `decryptWithTenantKeys`, `ByteStorage`,
-`blake2b256Hex`), one deterministic `wasm32-unknown-unknown` target instead
-of a per-platform native matrix. The artifact is ~186 KB raw / ~66 KB gzipped
+`blake2b256Hex`, `blake2b128Hex`), one deterministic `wasm32-unknown-unknown` target instead
+of a per-platform native matrix. The artifact is ~193 KB raw / ~70 KB gzipped
 plus ~27 KB of wasm-bindgen glue.
 
 It is built for speed, not size: `opt-level = 3` with wasm `simd128`
@@ -65,8 +65,9 @@ rotating.free(); // zeroize the whole keyring when the grace window ends
   buffer that is freed unwiped, and the build checks the generated glue for
   that. The returned key is the caller's to wipe. HKDF's working buffers stay
   on the stack in linear memory until later calls overwrite them.
-- `blake2b256Hex` copies its input (a cache key's encoded arguments) into
-  linear memory and wipes that copy before freeing it. The hasher's last block
+- `blake2b256Hex` and `blake2b128Hex` copy their input (a cache key's encoded
+  arguments, or a cache key) into linear memory and wipe that copy before
+  freeing it. The hasher's last block
   of input, up to 128 bytes and so all of a short key, stays on the stack in
   linear memory until later calls overwrite it. The inputs to `pack` and
   `encryptWithTenantKeys` stay in linear memory too, as heap copies freed

@@ -23,7 +23,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { file, type FileBackend } from '../../src/backends/file.js';
+import { blake2b16Hex } from '../../src/serialization/key-generator.js';
 import { assertFixture, oneOf, table } from '../fixtures/fixture-shape.js';
+import { KEY_HASH_LANES, useKeyHashLane } from '../fixtures/key-hash-lanes.js';
 
 /** sha256 of test-vectors/file-backend.json at the provenance above. */
 const FIXTURE_SHA256 = 'b7b0c51935a3a00ab340005ae1e091797b14938f92eecae23346bdccf0d12af4'; // pragma: allowlist secret
@@ -73,7 +75,12 @@ const READ_PATHS: Array<[string, (b: FileBackend, key: string) => Promise<unknow
   ['refreshTTL', (b, k) => b.refreshTTL(k, 3600), false],
 ];
 
-describe('Protocol file-backend vectors (spec/file-backend-format.md)', () => {
+const suite =
+  'Protocol file-backend vectors (spec/file-backend-format.md), names hashed through the %s';
+
+describe.each(KEY_HASH_LANES)(suite, (_, native) => {
+  useKeyHashLane(native);
+
   let dir: string;
   let backend: FileBackend;
 
@@ -118,6 +125,10 @@ describe('Protocol file-backend vectors (spec/file-backend-format.md)', () => {
       unknown_flag_expired: 'miss_preserve',
       reserved_nonzero_expired: 'miss_preserve',
     });
+  });
+
+  it.each(vectors.map((v) => [v.name, v] as const))('%s: names the file', (_, v) => {
+    expect(blake2b16Hex(v.key_utf8)).toBe(v.filename);
   });
 
   it.each(byAction('return_payload').map((v) => [v.name, v] as const))(
