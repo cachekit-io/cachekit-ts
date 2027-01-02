@@ -1,4 +1,5 @@
 import * as core from '@cachekit-io/cachekit-core-ts';
+import { logError } from '../logger.js';
 import {
   hashesInJs,
   setJsBlake2b,
@@ -63,7 +64,8 @@ setKeyHashBinding(blake2b256Hex, blake2b128Hex);
 if (hashesInJs()) {
   try {
     loadNoble();
-  } catch {
-    // Not fatal yet: the first hash in JS tries again, and throws if it must.
+  } catch (error) {
+    // Not fatal: the next hash in JS tries again, and throws if it must.
+    logError('[cachekit] nothing can hash yet; the next hash tries again', error);
   }
 }

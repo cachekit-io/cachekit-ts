@@ -26,12 +26,22 @@ export const KEY_HASH_LANES = [
 
 /** Hash the enclosing describe's keys through the binding or not, and drop it afterwards. */
 export function useKeyHashLane(native: boolean): void {
+  // A lane that silently fell back to JS, at once or on some vector, would pass
+  // and prove nothing.
+  const expectLane = () => {
+    expect(usingKeyHashBinding()).toBe(native);
+    expect(hashesInJs()).toBe(!native);
+  };
   beforeAll(() => {
     if (native) setKeyHashBinding(napi.blake2b256Hex, napi.blake2b128Hex);
     else setKeyHashBinding(undefined);
-    // A lane that silently fell back to JS would pass and prove nothing.
-    expect(usingKeyHashBinding()).toBe(native);
-    expect(hashesInJs()).toBe(!native);
+    expectLane();
   });
-  afterAll(() => setKeyHashBinding(undefined));
+  afterAll(() => {
+    try {
+      expectLane();
+    } finally {
+      setKeyHashBinding(undefined);
+    }
+  });
 }

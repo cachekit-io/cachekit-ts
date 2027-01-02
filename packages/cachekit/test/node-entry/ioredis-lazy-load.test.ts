@@ -48,6 +48,12 @@ describe.each(['esm', 'cjs'] as const)('built %s entry', (format) => {
  * bundle that cannot load it logs the failure. The minimal app never touches
  * the core.
  */
+// Its hashes answer the import-time self-test and nothing else: without them
+// the package would log that nothing in the bundle can hash.
+const stubCore = `module.exports = {
+  blake2b256Hex: () => '45f7f084c30bac7cbae2e1963bc6e6b0d8cb227a12927e97fb941d288fb1f9a3', // pragma: allowlist secret
+  blake2b128Hex: () => '5b9ad79f1309b3599ac3871688f3812c', // pragma: allowlist secret
+};`;
 const stubNativeCore: Plugin = {
   name: 'stub-native-core',
   setup(api) {
@@ -55,7 +61,7 @@ const stubNativeCore: Plugin = {
       path: 'core',
       namespace: 'stub',
     }));
-    api.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'module.exports = {};' }));
+    api.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: stubCore }));
   },
 };
 
