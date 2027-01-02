@@ -6,5 +6,8 @@
     "types": ["node", "@cloudflare/vitest-plugin/types"]
   },
   "include": ["src/**/*", "test/**/*"],
-  "exclude": ["node_modules", "dist"]
+  // ambient.ts declares the README examples' assumed names (cache, db, env…)
+  // as globals; the docs example check compiles it with the fences, and here
+  // it would put those names in scope for every test.
+  "exclude": ["node_modules", "dist", "test/docs/ambient.ts"]
 }
